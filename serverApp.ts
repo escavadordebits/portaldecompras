@@ -1196,6 +1196,7 @@ apiRouter.get('/approvals/draft-detail/:draftEntry', async (req, res) => {
 
 // 5. Submit Approval Decision (line-by-line or full, with automatic effective document conversion when fully approved)
 apiRouter.post('/approvals/decide', async (req, res) => {
+  try {
   const {
     draftDocEntry,
     decision, // 'ardApproved' | 'ardNotApproved'
@@ -1293,7 +1294,7 @@ apiRouter.post('/approvals/decide', async (req, res) => {
         const matchesTarget =
           (lineNum === undefined || lineNum === null || l.lineNum === Number(lineNum) || approveAllLines) &&
           (stageCode === undefined || stageCode === null || a.stageCode === Number(stageCode) || approveAllLines);
-        if (a.status === 'W' && matchesTarget && isEmailAuthorizedForStage(normalizedUserEmail, a.approverEmail)) {
+        if (matchesTarget && isEmailAuthorizedForStage(normalizedUserEmail, a.approverEmail)) {
           a.status = 'N';
           a.approvedBy = `${approverName} (${normalizedUserEmail})`;
           a.approvedAt = nowIso;
@@ -1495,6 +1496,13 @@ apiRouter.post('/approvals/decide', async (req, res) => {
     message: 'Aprovação da linha registrada. Aguardando demais aprovadores para efetivação no SAP.',
     approvalRecord: record
   });
+  } catch (err: any) {
+    console.error('Unhandled error in /approvals/decide:', err);
+    return res.status(500).json({
+      error: `Erro ao processar decisão de aprovação: ${err.message || 'Erro interno do servidor'}`,
+      details: err.stack
+    });
+  }
 });
 
 // Proxy middleware for general SAP requests

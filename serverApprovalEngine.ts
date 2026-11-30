@@ -716,7 +716,12 @@ export function registerPortalDraftApproval(params: {
     authorName: matchedAuthor?.name || params.authorName || params.authorEmail || 'Usuário Portal de Compras',
     authorEmail: emailLower || matchedAuthor?.email || '',
     cardCode: params.headerData?.CardCode || '',
-    cardName: params.headerData?.CardName || params.headerData?.RequesterName || params.headerData?.CardCode || 'Solicitação Interna',
+    cardName: (
+      params.objectType === '1470000113' ||
+      ['b1i', 'manager', 'sap', 'alertsvc', 'sa'].includes(String(params.headerData?.CardName || '').trim().toLowerCase())
+    )
+      ? (params.authorName || params.headerData?.RequesterName || params.headerData?.CardName || 'Solicitação Interna')
+      : (params.headerData?.CardName || params.headerData?.RequesterName || params.headerData?.CardCode || 'Solicitação Interna'),
     docTotal,
     bplId: params.headerData?.BPL_IDAssignedToInvoice || params.headerData?.BPLID || null,
     bplName: (params.headerData?.BPL_IDAssignedToInvoice === 3 || params.headerData?.BPLID === 3) ? 'QUALITECH MACAÉ' : 'QUALITECH MATRIZ',

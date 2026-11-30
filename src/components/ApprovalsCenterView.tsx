@@ -114,6 +114,21 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
     return tables[String(type)] || 'ODRF';
   };
 
+  const getDisplayPartnerOrRequester = (item: any) => {
+    if (!item) return '-';
+    const isServiceUser = ['b1i', 'manager', 'sap', 'alertsvc', 'sa'].includes(
+      String(item.cardName || '').trim().toLowerCase()
+    );
+    const isPurchaseRequest =
+      String(item.objectType) === '1470000113' ||
+      item.objectTypeLabel?.toLowerCase().includes('solicita') ||
+      item.targetTable === 'OPRQ';
+    if (isPurchaseRequest || isServiceUser) {
+      return item.authorName || item.requesterName || (isServiceUser ? 'Solicitação Interna' : item.cardName) || '-';
+    }
+    return item.cardName || item.authorName || '-';
+  };
+
   const fetchUnifiedData = async () => {
     setIsLoading(true);
     try {
@@ -913,9 +928,9 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
                           <span className="font-bold text-slate-800 text-xs uppercase tracking-tight">
                             {getObjectTypeName(item.objectType)}
                           </span>
-                          {item.cardName && (
+                          {getDisplayPartnerOrRequester(item) && (
                             <span className="text-[11px] text-slate-500 font-medium truncate max-w-[210px]">
-                              {item.cardName}
+                              {getDisplayPartnerOrRequester(item)}
                             </span>
                           )}
                           {item.docTotal > 0 && (
@@ -1096,7 +1111,7 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
                 <div>
                   <span className="text-[10px] font-bold text-slate-400 uppercase block">Fornecedor / Solicitante</span>
                   <span className="text-xs font-bold text-slate-800">
-                    {selectedApproval.cardName || selectedApproval.authorName || '-'}
+                    {getDisplayPartnerOrRequester(selectedApproval)}
                   </span>
                 </div>
                 <div>
