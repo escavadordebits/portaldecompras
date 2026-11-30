@@ -750,6 +750,19 @@ apiRouter.post('/approvals/create-draft', async (req, res) => {
     delete draftPayload.ProjectCode;
     delete draftPayload.ObjectType;
 
+    // For Purchase Requests without BP, do not pass PaymentMethod if it is not linked
+    if (meta.objType === '1470000113' && !draftPayload.CardCode) {
+      delete draftPayload.PaymentMethod;
+    }
+
+    // Default branch warehouse mapping
+    const defaultWarehouseByBpl: Record<number, string> = {
+      1: 'MT_01', // MATRIZ
+      3: 'MC_01', // MACAÉ
+      4: 'PB_01'  // PIABETÁ / MAGÉ
+    };
+    const branchDefaultWhs = defaultWarehouseByBpl[resolvedBpl] || (resolvedBpl === 3 ? 'MC_01' : 'MT_01');
+
     if (Array.isArray(draftPayload.DocumentLines)) {
       draftPayload.DocumentLines = draftPayload.DocumentLines.map((line: any) => {
         if (!line) return line;
@@ -760,8 +773,13 @@ apiRouter.post('/approvals/create-draft', async (req, res) => {
         copy.ShipDate = String(copy.ShipDate || lineReqDate).split('T')[0];
         delete copy.RequriedDate;
         if (!copy.CostingCode) copy.CostingCode = 'BR';
-        if (!copy.CostingCode2) copy.CostingCode2 = 'MATRIZ';
+        if (!copy.CostingCode2) copy.CostingCode2 = resolvedBpl === 3 ? 'MACAE' : 'MATRIZ';
         if (!copy.CostingCode3) copy.CostingCode3 = 'OPER_OFF';
+
+        // Ensure Warehouse matches document branch
+        if (!copy.WarehouseCode || (resolvedBpl === 1 && copy.WarehouseCode.startsWith('MC_')) || (resolvedBpl === 3 && copy.WarehouseCode.startsWith('MT_'))) {
+          copy.WarehouseCode = branchDefaultWhs;
+        }
         return copy;
       });
     }
@@ -1345,7 +1363,12 @@ apiRouter.post('/approvals/decide', async (req, res) => {
     }
   }
 
-  if (stagesUpdatedCount === 0) {
+  // If user already approved earlier, check if all lines are approved or if document is already approved
+  const isAlreadyApprovedByUser = record.lines.some(line =>
+    line.requiredApprovers.some(app => isEmailAuthorizedForStage(normalizedUserEmail, app.approverEmail) && app.status === 'Y')
+  );
+
+  if (stagesUpdatedCount === 0 && !isAlreadyApprovedByUser) {
     return res.status(403).json({
       error: `Nenhuma etapa pendente vinculada ao e-mail ${normalizedUserEmail} foi encontrada para aprovação.`
     });
@@ -1391,6 +1414,52 @@ apiRouter.post('/approvals/decide', async (req, res) => {
       let convertedDocEntry: number | null = null;
       let convertedDocNum: number | null = null;
       let conversionMethod = 'DraftsService_SaveDraftToDocument';
+
+      // Pre-check & repair draft in SAP (e.g. ensure lines have warehouse assigned to draft branch & PaymentMethod is valid)
+      try {
+        const checkDraftRes = await axios.get(`${sapConfig.baseUrl}/Drafts(${docEntry})`, {
+          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+          headers: { 'Cookie': auth.cookieHeader, 'Accept': 'application/json' },
+          timeout: 15000
+        });
+        const currentDraft = checkDraftRes.data;
+        const draftBpl = Number(currentDraft?.BPL_IDAssignedToInvoice || currentDraft?.BPLID || 1);
+        const correctWhs = draftBpl === 3 ? 'MC_01' : (draftBpl === 4 ? 'PB_01' : 'MT_01');
+
+        let needsPatch = false;
+        const patchPayload: any = {};
+
+        // In Purchase Requests without BP, remove PaymentMethod if present
+        if (record.objectType === '1470000113' && !currentDraft.CardCode && currentDraft.PaymentMethod) {
+          patchPayload.PaymentMethod = null;
+          needsPatch = true;
+        }
+
+        if (Array.isArray(currentDraft.DocumentLines)) {
+          const patchedLines: any[] = [];
+          currentDraft.DocumentLines.forEach((dl: any) => {
+            if ((draftBpl === 1 && String(dl.WarehouseCode || '').startsWith('MC_')) ||
+                (draftBpl === 3 && String(dl.WarehouseCode || '').startsWith('MT_'))) {
+              patchedLines.push({ LineNum: dl.LineNum, WarehouseCode: correctWhs });
+            }
+          });
+          if (patchedLines.length > 0) {
+            patchPayload.DocumentLines = patchedLines;
+            needsPatch = true;
+          }
+        }
+
+        if (needsPatch) {
+          console.log(`[REPAIR DRAFT] Auto-patching Draft(${docEntry}) to align with branch ${draftBpl}...`, patchPayload);
+          await axios.patch(`${sapConfig.baseUrl}/Drafts(${docEntry})`, patchPayload, {
+            httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+            headers: { 'Cookie': auth.cookieHeader, 'Content-Type': 'application/json' },
+            timeout: 15000
+          });
+        }
+      } catch (patchErr: any) {
+        console.warn(`[REPAIR DRAFT WARNING] Could not pre-patch draft ${docEntry}:`, patchErr.message);
+      }
 
       // Method 1: DraftsService_SaveDraftToDocument
       try {

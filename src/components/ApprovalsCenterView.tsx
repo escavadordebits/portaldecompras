@@ -302,7 +302,12 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
 
       await fetchUnifiedData();
     } catch (err: any) {
-      toast.error(err?.message || 'Erro ao processar decisão de aprovação.');
+      const errorMsg =
+        err?.response?.data?.error ||
+        err?.response?.data?.message ||
+        err?.message ||
+        'Erro ao processar decisão de aprovação.';
+      toast.error(errorMsg);
     } finally {
       setIsActionLoading(false);
     }
