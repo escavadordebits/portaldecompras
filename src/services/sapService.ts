@@ -4057,6 +4057,19 @@ export const sapService = {
     }
   },
 
+  convertApprovedDraft: async (draftDocEntry: number, userEmail?: string, userName?: string) => {
+    try {
+      const response = await api.post('/approvals/convert-draft', {
+        draftDocEntry,
+        userEmail,
+        userName
+      });
+      return response.data;
+    } catch (error) {
+      return handleApiError(error, 'convertApprovedDraft');
+    }
+  },
+
   // Get currencies linked to a Business Partner (supports multi-currency '##' or BPCurrenciesCollection)
   getPartnerCurrencies: async (cardCode?: string): Promise<string[]> => {
     const standardCurrencies = ['R$', 'USD', 'EUR', 'GBP', 'CAD', 'CHF'];

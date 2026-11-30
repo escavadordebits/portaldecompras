@@ -228,6 +228,35 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
     }
   };
 
+  const handleConvertApprovedDraft = async (draftEntry: number) => {
+    if (!draftEntry) return;
+    setIsActionLoading(true);
+    try {
+      const result = await sapService.convertApprovedDraft(
+        draftEntry,
+        normalizedLoggedEmail,
+        userName || normalizedLoggedEmail
+      );
+      toast.success(
+        result?.message || `Esboço #${draftEntry} efetivado com sucesso no SAP (DocNum: ${result?.convertedDocNum || result?.convertedDocEntry})!`,
+        { duration: 8000 }
+      );
+      if (result?.approvalRecord) {
+        setSelectedApproval(result.approvalRecord);
+      }
+      await fetchUnifiedData();
+    } catch (err: any) {
+      const errorMsg =
+        err?.response?.data?.error ||
+        err?.response?.data?.message ||
+        err?.message ||
+        'Erro ao efetivar documento no SAP.';
+      toast.error(errorMsg);
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
   const handleDecideLineOrDocument = async (params: {
     decision: 'ardApproved' | 'ardNotApproved';
     lineNum?: number;
@@ -458,6 +487,56 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Alert Banner for Author when Documents are Approved and waiting for Effective Conversion */}
+      {(() => {
+        const myApprovedDrafts = approvals.filter(
+          a => a.status === 'Y' && !a.convertedDocEntry &&
+            (isEmailAuthorizedForStage(normalizedLoggedEmail, a.authorEmail) ||
+             String(a.authorName || '').toLowerCase().includes(String(userName || '').toLowerCase()))
+        );
+
+        if (myApprovedDrafts.length === 0) return null;
+
+        return (
+          <div className="bg-gradient-to-r from-emerald-600 to-teal-700 text-white p-4 rounded-xl shadow-md border border-emerald-400/40 flex flex-col md:flex-row md:items-center justify-between gap-4 animate-in fade-in slide-in-from-top-2 duration-300">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 bg-white/20 rounded-lg text-white mt-0.5">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div>
+                <h4 className="text-sm font-black uppercase tracking-wider text-emerald-100 flex items-center gap-2">
+                  Sua Solicitação foi Aprovada pelos Responsáveis!
+                  <span className="px-2 py-0.5 bg-white text-emerald-800 text-[10px] font-black rounded-full">
+                    {myApprovedDrafts.length} {myApprovedDrafts.length === 1 ? 'pendente de efetivação' : 'pendentes de efetivação'}
+                  </span>
+                </h4>
+                <p className="text-xs text-white/90 mt-1 font-medium leading-relaxed">
+                  O processo de aprovação foi concluído com sucesso. Como solicitante, você já pode efetivar o registro no SAP de forma definitiva.
+                </p>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {myApprovedDrafts.map(d => (
+                    <span key={d.draftDocEntry || d.code} className="px-2 py-1 bg-white/15 rounded text-[11px] font-bold font-mono">
+                      Esboço #{d.draftDocEntry || d.code} ({d.objectTypeLabel || 'Solicitação'}) • R$ {Number(d.docTotal || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isActionLoading}
+                onClick={() => handleConvertApprovedDraft(Number(myApprovedDrafts[0].draftDocEntry || myApprovedDrafts[0].code))}
+                className="px-4 py-2.5 bg-white text-emerald-800 hover:bg-emerald-50 rounded-lg text-xs font-black uppercase tracking-wider shadow-md transition-all flex items-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                Efetivar Solicitação no SAP
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Security Identity Banner */}
       <div className="bg-slate-900 text-white px-5 py-3 rounded-xl border border-slate-700 flex flex-wrap items-center justify-between gap-4 shadow-sm">
         <div className="flex items-center gap-3">
@@ -1015,9 +1094,14 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
                               <Clock className="w-3.5 h-3.5" /> Nenhuma decisão ainda
                             </span>
                           )}
-                          {item.status === 'Y' && (
+                          {item.status === 'Y' && item.convertedDocEntry && (
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600 uppercase">
                               <CheckCircle2 className="w-3.5 h-3.5" /> Autorizado & Efetivado
+                            </span>
+                          )}
+                          {item.status === 'Y' && !item.convertedDocEntry && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded border border-emerald-300 uppercase w-fit">
+                              <CheckCircle2 className="w-3.5 h-3.5" /> Aprovado (Pendente Efetivação)
                             </span>
                           )}
                           {item.status === 'N' && (
@@ -1051,14 +1135,31 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
 
                       {/* Actions */}
                       <td className="px-5 py-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenDecisionModal(item)}
-                          className="px-3.5 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all shadow-sm inline-flex items-center gap-1.5"
-                        >
-                          {item.status === 'W' ? 'Analisar Linhas / Decidir' : 'Ver Aprovações por Linha'}
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="flex items-center justify-end gap-2">
+                          {item.status === 'Y' && !item.convertedDocEntry && (
+                            <button
+                              type="button"
+                              disabled={isActionLoading}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleConvertApprovedDraft(Number(item.draftDocEntry || item.code));
+                              }}
+                              className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all shadow-sm inline-flex items-center gap-1"
+                              title="Efetivar este documento aprovado diretamente no SAP"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Efetivar Registro
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenDecisionModal(item)}
+                            className="px-3.5 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all shadow-sm inline-flex items-center gap-1.5"
+                          >
+                            {item.status === 'W' ? 'Analisar Linhas / Decidir' : 'Ver Aprovações por Linha'}
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1143,6 +1244,10 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
                   ) : selectedApproval.status === 'N' ? (
                     <span className="text-xs font-black text-rose-600 flex items-center gap-1">
                       <XCircle className="w-4 h-4" /> Esboço Recusado / Cancelado
+                    </span>
+                  ) : selectedApproval.status === 'Y' && !selectedApproval.convertedDocEntry ? (
+                    <span className="text-xs font-black text-emerald-600 flex items-center gap-1">
+                      <CheckCircle2 className="w-4 h-4" /> Esboço Aprovado (Aguardando Efetivação do Autor)
                     </span>
                   ) : (
                     <span className="text-xs font-bold text-amber-600 flex items-center gap-1">
@@ -1407,6 +1512,17 @@ export const ApprovalsCenterView: React.FC<ApprovalsCenterViewProps> = ({
                         : `Aprovar Todas as Minhas Etapas (${myPendingStagesInSelected})`}
                     </button>
                   </>
+                )}
+                {selectedApproval.status === 'Y' && !selectedApproval.convertedDocEntry && (
+                  <button
+                    type="button"
+                    disabled={isActionLoading}
+                    onClick={() => handleConvertApprovedDraft(Number(selectedApproval.draftDocEntry || selectedApproval.code))}
+                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-black uppercase tracking-wider shadow-lg transition-all disabled:opacity-50 flex items-center gap-2"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {isActionLoading ? 'Efetivando no SAP...' : 'Efetivar Registro no SAP Agora'}
+                  </button>
                 )}
                 <button
                   type="button"

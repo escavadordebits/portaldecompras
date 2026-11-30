@@ -3806,7 +3806,14 @@ function CreateOrderView({
         setIsEmailModalOpen(true);
       } else {
         if (isDraftCreated) {
-          toast.success(`Esboço de ${cleanDocTitle} Nº ${genDocEntry || genDocNum} gravado com sucesso no SAP!`, { duration: 8000 });
+          if (!isDraftMode) {
+            toast.warning(
+              `Aviso de Aprovação: Este documento foi gravado como Esboço (ODRF #${genDocEntry || genDocNum}) pois entrou no processo de aprovação da empresa. Assim que aprovado pelas alçadas, você poderá efetivá-lo.`,
+              { duration: 10000 }
+            );
+          } else {
+            toast.success(`Esboço de ${cleanDocTitle} Nº ${genDocEntry || genDocNum} gravado com sucesso no SAP!`, { duration: 8000 });
+          }
         } else {
           toast.success(`${cleanDocTitle} Nº ${genDocNum || genDocEntry} gerado(a) com sucesso no SAP!`, { duration: 8000 });
         }

@@ -1381,6 +1381,22 @@ apiRouter.post('/approvals/decide', async (req, res) => {
 
   console.log(`Approval check for Draft ${docEntry}: allLinesApproved = ${allLinesApproved}`);
 
+  // Special Rule: Solicitação de Compra (1470000113 / OPRQ) NÃO deve ser convertida automaticamente pelo aprovador.
+  // Ela continua em Esboço aprovado (status: 'Y') para que o próprio usuário autor receba a notificação e decida efetivá-la.
+  const isPurchaseRequestDoc = String(record.objectType) === '1470000113' || record.targetTable === 'OPRQ';
+
+  if (allLinesApproved && isPurchaseRequestDoc) {
+    record.status = 'Y';
+    writePortalApprovalsStore(store);
+    return res.json({
+      success: true,
+      message: `Todas as etapas foram aprovadas com sucesso! A Solicitação de Compra permanece como Esboço Aprovado no SAP (ODRF #${docEntry}) e o autor (${record.authorName || record.authorEmail || 'solicitante'}) já pode efetivá-la no Portal.`,
+      approvalRecord: record,
+      isPurchaseRequestDraftApproved: true,
+      pendingAuthorConversion: true
+    });
+  }
+
   if (allLinesApproved) {
     record.status = 'Y';
 
@@ -1571,6 +1587,194 @@ apiRouter.post('/approvals/decide', async (req, res) => {
       error: `Erro ao processar decisão de aprovação: ${err.message || 'Erro interno do servidor'}`,
       details: err.stack
     });
+  }
+});
+
+// 5.1 Convert Approved Draft to Effective SAP Document (Manual Trigger by Author or Authorized User)
+apiRouter.post('/approvals/convert-draft', async (req, res) => {
+  const { draftDocEntry, userEmail = '', userName = '' } = req.body;
+  const docEntry = Number(draftDocEntry);
+
+  if (isNaN(docEntry)) {
+    return res.status(400).json({ error: 'Número do Esboço inválido para conversão.' });
+  }
+
+  const store = readPortalApprovalsStore();
+  const recordIndex = store.findIndex(r => r.draftDocEntry === docEntry);
+  if (recordIndex === -1) {
+    return res.status(404).json({ error: `Esboço #${docEntry} não encontrado no controle de aprovações.` });
+  }
+
+  const record = store[recordIndex];
+
+  // Must be approved
+  if (record.status !== 'Y') {
+    return res.status(400).json({
+      error: 'Este esboço ainda não possui todas as etapas de aprovação concluídas.'
+    });
+  }
+
+  // Idempotency: Already converted
+  if (record.convertedDocEntry) {
+    return res.json({
+      success: true,
+      message: `Documento já efetivado anteriormente no SAP (DocNum: ${record.convertedDocNum || record.convertedDocEntry}).`,
+      approvalRecord: record,
+      convertedDocEntry: record.convertedDocEntry,
+      convertedDocNum: record.convertedDocNum
+    });
+  }
+
+  const lockAcquired = acquireConversionLock(docEntry);
+  if (!lockAcquired) {
+    return res.status(409).json({
+      error: `Conversão do esboço #${docEntry} já está em andamento.`
+    });
+  }
+
+  try {
+    const targetDb = record.companyDB || (req.headers['x-sap-company'] as string) || req.cookies['B1COMPANYDB'] || config.sap.defaultCompany;
+    const auth = await doSapLogin(req, res, false, targetDb);
+    const sapConfig = getSapConfig(req);
+    const nowIso = new Date().toISOString();
+
+    console.log(`[MANUAL CONVERSION] Author ${userEmail} converting Approved Draft(${docEntry}) to effective SAP document...`);
+
+    let convertedDocEntry: number | null = null;
+    let convertedDocNum: number | null = null;
+    let conversionMethod = 'DraftsService_SaveDraftToDocument';
+
+    // Auto-patch draft to ensure Warehouse and PaymentMethod match rules
+    try {
+      const checkDraftRes = await axios.get(`${sapConfig.baseUrl}/Drafts(${docEntry})`, {
+        httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+        headers: { 'Cookie': auth.cookieHeader, 'Accept': 'application/json' },
+        timeout: 15000
+      });
+      const currentDraft = checkDraftRes.data;
+      const draftBpl = Number(currentDraft?.BPL_IDAssignedToInvoice || currentDraft?.BPLID || 1);
+      const correctWhs = draftBpl === 3 ? 'MC_01' : (draftBpl === 4 ? 'PB_01' : 'MT_01');
+
+      let needsPatch = false;
+      const patchPayload: any = {};
+
+      if (record.objectType === '1470000113' && !currentDraft.CardCode && currentDraft.PaymentMethod) {
+        patchPayload.PaymentMethod = null;
+        needsPatch = true;
+      }
+
+      if (Array.isArray(currentDraft.DocumentLines)) {
+        const patchedLines: any[] = [];
+        currentDraft.DocumentLines.forEach((dl: any) => {
+          if ((draftBpl === 1 && String(dl.WarehouseCode || '').startsWith('MC_')) ||
+              (draftBpl === 3 && String(dl.WarehouseCode || '').startsWith('MT_'))) {
+            patchedLines.push({ LineNum: dl.LineNum, WarehouseCode: correctWhs });
+          }
+        });
+        if (patchedLines.length > 0) {
+          patchPayload.DocumentLines = patchedLines;
+          needsPatch = true;
+        }
+      }
+
+      if (needsPatch) {
+        await axios.patch(`${sapConfig.baseUrl}/Drafts(${docEntry})`, patchPayload, {
+          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+          headers: { 'Cookie': auth.cookieHeader, 'Content-Type': 'application/json' },
+          timeout: 15000
+        });
+      }
+    } catch (patchErr: any) {
+      console.warn('Pre-patch check warning before manual conversion:', patchErr.message);
+    }
+
+    // Method 1: DraftsService_SaveDraftToDocument
+    try {
+      const convertRes = await axios.post(
+        `${sapConfig.baseUrl}/DraftsService_SaveDraftToDocument`,
+        {
+          Document: {
+            DocEntry: docEntry
+          }
+        },
+        {
+          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+          headers: {
+            'Cookie': auth.cookieHeader,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+          },
+          timeout: 35000
+        }
+      );
+
+      if (convertRes.data) {
+        convertedDocEntry = Number(convertRes.data.DocEntry || convertRes.data.Document?.DocEntry || convertRes.data.DocNum);
+        convertedDocNum = Number(convertRes.data.DocNum || convertRes.data.Document?.DocNum || convertedDocEntry);
+      }
+    } catch (saveDraftErr: any) {
+      console.warn(`DraftsService_SaveDraftToDocument failed, attempting fallback POST: ${saveDraftErr.message}`);
+      conversionMethod = 'Draft_Clone_And_Post';
+      const draftGetRes = await axios.get(`${sapConfig.baseUrl}/Drafts(${docEntry})`, {
+        httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+        headers: { 'Cookie': auth.cookieHeader, 'Accept': 'application/json' },
+        timeout: 20000
+      });
+
+      const draftObj = draftGetRes.data;
+      const targetMeta = resolveMarketingObjectMeta(record.objectType, draftObj.DocObjectCode);
+      const targetEndpoint = targetMeta.serviceLayerEndpoint;
+
+      const finalDocPayload = { ...draftObj };
+      delete finalDocPayload.DocEntry;
+      delete finalDocPayload.DocNum;
+      delete finalDocPayload.DocObjectCode;
+      delete finalDocPayload.ObjectType;
+      delete finalDocPayload.ApprovalTemplatesID;
+
+      const postDocRes = await axios.post(`${sapConfig.baseUrl}/${targetEndpoint}`, finalDocPayload, {
+        httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+        headers: {
+          'Cookie': auth.cookieHeader,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        timeout: 35000
+      });
+
+      convertedDocEntry = Number(postDocRes.data?.DocEntry);
+      convertedDocNum = Number(postDocRes.data?.DocNum || convertedDocEntry);
+
+      try {
+        await axios.post(`${sapConfig.baseUrl}/Drafts(${docEntry})/Cancel`, {}, {
+          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+          headers: { 'Cookie': auth.cookieHeader },
+          timeout: 10000
+        });
+      } catch {}
+    }
+
+    record.convertedDocEntry = convertedDocEntry;
+    record.convertedDocNum = convertedDocNum;
+    record.convertedAt = nowIso;
+    record.conversionMethod = conversionMethod;
+    writePortalApprovalsStore(store);
+
+    return res.json({
+      success: true,
+      message: `Esboço #${docEntry} efetivado com sucesso no SAP pelo solicitante! Número do Documento Efetivo: ${record.convertedDocNum || record.convertedDocEntry}`,
+      convertedDocEntry,
+      convertedDocNum,
+      conversionMethod,
+      approvalRecord: record
+    });
+  } catch (convErr: any) {
+    console.error('Manual conversion error:', convErr);
+    return res.status(500).json({
+      error: `Erro ao efetivar documento no SAP: ${convErr.message}`
+    });
+  } finally {
+    releaseConversionLock(docEntry);
   }
 });
 
