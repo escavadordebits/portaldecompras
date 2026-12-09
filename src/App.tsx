@@ -3569,9 +3569,11 @@ function CreateOrderView({
             ProjectCode: l.CostingCode4 || l.ProjectCode || 'BASE',
             CostingCode5: l.CostingCode5 || undefined,
             Usage: l.Usage !== undefined && l.Usage !== null ? String(l.Usage) : undefined,
-            BaseType: l.BaseType,
-            BaseEntry: l.BaseEntry,
-            BaseLine: l.BaseLine
+            ...(l.BaseType !== undefined && l.BaseType !== null && Number(l.BaseType) !== -1 && l.BaseEntry !== undefined && l.BaseEntry !== null && Number(l.BaseEntry) > 0 ? {
+              BaseType: Number(l.BaseType),
+              BaseEntry: Number(l.BaseEntry),
+              BaseLine: l.BaseLine !== undefined && l.BaseLine !== null ? Number(l.BaseLine) : 0
+            } : {})
           };
         })
       );
@@ -3816,10 +3818,10 @@ function CreateOrderView({
             ProjectCode: lineProject,
             CostingCode5: i.CostingCode5 || undefined,
             Usage: lineUsage || undefined,
-            ...(i.BaseType !== undefined && i.BaseEntry !== undefined ? {
-              BaseType: i.BaseType,
-              BaseEntry: i.BaseEntry,
-              BaseLine: i.BaseLine ?? 0
+            ...(i.BaseType !== undefined && i.BaseType !== null && Number(i.BaseType) !== -1 && i.BaseEntry !== undefined && i.BaseEntry !== null && Number(i.BaseEntry) > 0 ? {
+              BaseType: Number(i.BaseType),
+              BaseEntry: Number(i.BaseEntry),
+              BaseLine: i.BaseLine !== undefined && i.BaseLine !== null ? Number(i.BaseLine) : 0
             } : {})
           };
         })

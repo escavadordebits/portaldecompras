@@ -961,6 +961,11 @@ apiRouter.patch('/approvals/draft/:draftEntry', async (req, res) => {
         const copy = { ...line };
         delete copy.ProjectCode;
         delete copy.RequriedDate;
+        if (copy.BaseType === -1 || copy.BaseEntry === null || copy.BaseEntry === undefined || Number(copy.BaseEntry) <= 0) {
+          delete copy.BaseType;
+          delete copy.BaseEntry;
+          delete copy.BaseLine;
+        }
         const lineReqDate = String(copy.RequiredDate || copy.ShipDate || fallbackLineDate).split('T')[0];
         copy.RequiredDate = lineReqDate;
         copy.ShipDate = String(copy.ShipDate || lineReqDate).split('T')[0];
@@ -2089,6 +2094,11 @@ apiRouter.all('/sap/*', async (req, res) => {
         if (!line) return line;
         const copy = { ...line };
         delete copy.ProjectCode;
+        if (copy.BaseType === -1 || copy.BaseEntry === null || copy.BaseEntry === undefined || Number(copy.BaseEntry) <= 0) {
+          delete copy.BaseType;
+          delete copy.BaseEntry;
+          delete copy.BaseLine;
+        }
         const lineReqDate = String(copy.RequiredDate || copy.RequriedDate || copy.ShipDate || fallbackLineDate).split('T')[0];
         copy.RequiredDate = lineReqDate;
         copy.ShipDate = String(copy.ShipDate || lineReqDate).split('T')[0];
