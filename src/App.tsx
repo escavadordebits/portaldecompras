@@ -5210,37 +5210,7 @@ function ListOrdersView({
   };
 
   useEffect(() => {
-    if (editingDoc) {
-    const editFormTitle = currentTypeHint === 'request'
-      ? 'Nova Solicitação de Compra'
-      : currentTypeHint === 'quotation'
-      ? 'Nova Cotação de Compra'
-      : currentTypeHint === 'downpayment'
-      ? 'Novo Adiantamento a Fornecedor'
-      : 'Novo Pedido de Compra';
-
-    return (
-      <CreateOrderView
-        key={`edit-${currentTypeHint}-${editingDoc.DocEntry}`}
-        title={editFormTitle}
-        userEmail={userEmail}
-        allowAttachments={true}
-        editingDoc={editingDoc}
-        onUpdate={resolvedUpdateOrder}
-        onCancelEdit={() => setEditingDoc(null)}
-        onSavedEdit={async () => {
-          const editedEntry = editingDoc.DocEntry;
-          setEditingDoc(null);
-          await handleFetchOrders();
-          if (selectedDocEntry && Number(selectedDocEntry) === Number(editedEntry)) {
-            await handleFetchOrderDetail(editedEntry);
-          }
-        }}
-      />
-    );
-  }
-
-  if (selectedDocEntry) {
+    if (selectedDocEntry) {
       handleFetchOrderDetail(selectedDocEntry);
     } else {
       setSelectedOrder(null);
@@ -5468,6 +5438,36 @@ function ListOrdersView({
     }
     return parts.length > 0 ? parts.join(' | ') : null;
   }, [appliedFilters]);
+
+  if (editingDoc) {
+    const editFormTitle = currentTypeHint === 'request'
+      ? 'Nova Solicitação de Compra'
+      : currentTypeHint === 'quotation'
+      ? 'Nova Cotação de Compra'
+      : currentTypeHint === 'downpayment'
+      ? 'Novo Adiantamento a Fornecedor'
+      : 'Novo Pedido de Compra';
+
+    return (
+      <CreateOrderView
+        key={`edit-${currentTypeHint}-${editingDoc.DocEntry}`}
+        title={editFormTitle}
+        userEmail={userEmail}
+        allowAttachments={true}
+        editingDoc={editingDoc}
+        onUpdate={resolvedUpdateOrder}
+        onCancelEdit={() => setEditingDoc(null)}
+        onSavedEdit={async () => {
+          const editedEntry = editingDoc.DocEntry;
+          setEditingDoc(null);
+          await handleFetchOrders();
+          if (selectedDocEntry && Number(selectedDocEntry) === Number(editedEntry)) {
+            await handleFetchOrderDetail(editedEntry);
+          }
+        }}
+      />
+    );
+  }
 
   if (selectedOrder || isDetailLoading) {
     return (
