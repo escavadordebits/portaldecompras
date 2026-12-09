@@ -195,18 +195,23 @@ export function buildODataQuery(
 
     const clauses: string[] = [];
 
+    const isPurchaseRequestEndpoint = /PurchaseRequests/i.test(basePath);
+
     if (hasValidDocNum) {
       clauses.push(`DocNum eq ${numVal}`);
       clauses.push(`DocEntry eq ${numVal}`);
     }
 
-    if (isCardCode) {
+    if (isCardCode && !isPurchaseRequestEndpoint) {
       clauses.push(`CardCode eq '${upper}'`);
     }
 
     // SAP HANA contains() is strictly case-sensitive.
     // We add uppercase, lowercase, and original variants to ensure matching regardless of typing case.
-    const textFields = ['CardCode', 'CardName', 'NumAtCard', 'Comments'];
+    // PurchaseRequests (OPRQ) does not have CardCode/CardName/NumAtCard header fields in SAP Service Layer.
+    const textFields = isPurchaseRequestEndpoint
+      ? ['RequesterName', 'RequesterEmail', 'Comments']
+      : ['CardCode', 'CardName', 'NumAtCard', 'Comments'];
     const addedClauses = new Set<string>();
 
     for (const field of textFields) {
@@ -232,7 +237,7 @@ export function buildODataQuery(
     }
 
     // Special handling for ForSea / ForeSea
-    if (upper.includes('FORSEA') || upper.includes('FORESEA')) {
+    if (!isPurchaseRequestEndpoint && (upper.includes('FORSEA') || upper.includes('FORESEA'))) {
       const foreseaClause = `contains(CardName, 'FORESEA')`;
       if (!addedClauses.has(foreseaClause)) {
         clauses.push(foreseaClause);
@@ -242,7 +247,7 @@ export function buildODataQuery(
     }
 
     // Dynamic resolution from cached customer base (matches CNPJ, fuzzy names, etc.)
-    if (_cachedCustomers && _cachedCustomers.length > 0) {
+    if (!isPurchaseRequestEndpoint && _cachedCustomers && _cachedCustomers.length > 0) {
       const matches = _cachedCustomers.filter(c => matchPartnerQuery(c, raw));
       for (const m of matches.slice(0, 5)) {
         if (m.CardCode) {
@@ -492,6 +497,37 @@ async function fetchCachedUnifiedApprovals(): Promise<any[]> {
   }
 }
 
+export function isSapServiceUser(value?: string | null): boolean {
+  const normalized = String(value || '').trim().toLowerCase();
+  return normalized === 'b1i' || normalized === 'alertsvc';
+}
+
+export function formatNameFromEmailAddress(email?: string | null): string {
+  const raw = String(email || '').trim();
+  if (!raw || !raw.includes('@')) return '';
+  return raw
+    .split('@')[0]
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map(part => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
+}
+
+export function sanitizeDisplayRequester(
+  candidates: Array<string | null | undefined>,
+  email?: string | null,
+  fallback = '-'
+): string {
+  for (const cand of candidates) {
+    const str = String(cand || '').trim();
+    if (!str || isSapServiceUser(str)) continue;
+    return str;
+  }
+  const fromEmail = formatNameFromEmailAddress(email);
+  if (fromEmail && !isSapServiceUser(fromEmail)) return fromEmail;
+  return fallback;
+}
+
 async function mergePendingPortalDraftsForObjectType(effectiveDocs: any[], targetObjType: string): Promise<any[]> {
   try {
     const meta = resolveMarketingObjectMeta(targetObjType);
@@ -509,14 +545,26 @@ async function mergePendingPortalDraftsForObjectType(effectiveDocs: any[], targe
       .filter((rec: any) => !existingEntries.has(Number(rec.draftDocEntry)))
       .map((rec: any) => {
         const payload = rec.draftPayload || {};
+        const safeEmail = rec.authorEmail || payload.RequesterEmail || '';
+        const safeRequesterName = sanitizeDisplayRequester(
+          [rec.authorName, payload.RequesterName, payload.Requester],
+          safeEmail,
+          ''
+        );
+        const safeCardName = sanitizeDisplayRequester(
+          [rec.cardName, payload.CardName, safeRequesterName],
+          safeEmail,
+          ''
+        );
         return {
           ...payload,
           DocEntry: Number(rec.draftDocEntry),
           DocNum: rec.draftDocNum || rec.draftDocEntry,
           CardCode: rec.cardCode || payload.CardCode || '',
-          CardName: rec.cardName || payload.CardName || rec.authorName || '',
-          RequesterName: payload.RequesterName || rec.authorName || '',
-          RequesterEmail: payload.RequesterEmail || rec.authorEmail || '',
+          CardName: safeCardName,
+          Requester: safeRequesterName,
+          RequesterName: safeRequesterName,
+          RequesterEmail: safeEmail,
           DocDate: payload.DocDate || rec.creationDate || new Date().toISOString(),
           DocTotal: rec.docTotal ?? payload.DocTotal ?? 0,
           BPL_IDAssignedToInvoice: rec.bplId ?? payload.BPL_IDAssignedToInvoice,
@@ -667,7 +715,7 @@ export const sapService = {
   getPurchaseRequests: async (options?: number | (ODataQueryOptions & { draftsOnly?: boolean })) => {
     try {
       if (typeof options === 'object' && Boolean(options?.draftsOnly)) {
-        return await getDraftsForDocObjectCode('oPurchaseRequests', '1470000113', options);
+        return await getDraftsForDocObjectCode('oPurchaseRequest', '1470000113', options);
       }
       const url = buildODataQuery('/sap/PurchaseRequests', options, 20, 'DocEntry desc');
       const response = await api.get(url);
@@ -1140,19 +1188,22 @@ export const sapService = {
           payload: cleanData,
           userEmail
         });
+        cachedUnifiedApprovals = null;
         return draftRes.data;
       }
       try {
         const response = await api.patch(`/sap/PurchaseQuotations(${docEntry})`, data);
+        cachedUnifiedApprovals = null;
         return response.data;
       } catch (err: any) {
-        if (err?.response?.status === 404 || err?.response?.status === 400) {
+        if (err?.response?.status === 404) {
           const draftRes = await api.patch(`/approvals/draft/${docEntry}`, {
             objectType: '540000006',
             docObjectCode: 'oPurchaseQuotations',
             payload: data,
             userEmail
           });
+          cachedUnifiedApprovals = null;
           return draftRes.data;
         }
         throw err;
@@ -1422,9 +1473,11 @@ export const sapService = {
           payload: cleanData,
           userEmail
         });
+        cachedUnifiedApprovals = null;
         return draftRes.data;
       }
       const response = await api.patch(`/sap/PurchaseOrders(${docEntry})`, data);
+      cachedUnifiedApprovals = null;
       return response.data;
     } catch (error) {
       return handleApiError(error, 'updatePurchaseOrder');
@@ -1438,13 +1491,15 @@ export const sapService = {
         delete cleanData._isDraft;
         const draftRes = await api.patch(`/approvals/draft/${docEntry}`, {
           objectType: '1470000113',
-          docObjectCode: 'oPurchaseRequests',
+          docObjectCode: 'oPurchaseRequest',
           payload: cleanData,
           userEmail
         });
+        cachedUnifiedApprovals = null;
         return draftRes.data;
       }
       const response = await api.patch(`/sap/PurchaseRequests(${docEntry})`, data);
+      cachedUnifiedApprovals = null;
       return response.data;
     } catch (error) {
       return handleApiError(error, 'updatePurchaseRequest');
@@ -1462,13 +1517,59 @@ export const sapService = {
           payload: cleanData,
           userEmail
         });
+        cachedUnifiedApprovals = null;
         return draftRes.data;
       }
       const response = await api.patch(`/sap/PurchaseDownPayments(${docEntry})`, data);
+      cachedUnifiedApprovals = null;
       return response.data;
     } catch (error) {
       return handleApiError(error, 'updatePurchaseDownPayment');
     }
+  },
+
+  cancelPurchaseDocument: async (endpoint: string, docEntry: number, isDraft = false) => {
+    try {
+      if (isDraft) {
+        try {
+          const res = await api.post(`/sap/Drafts(${docEntry})/Cancel`, {});
+          cachedUnifiedApprovals = null;
+          return { success: true, action: 'cancel_draft', data: res.data };
+        } catch {
+          const delRes = await api.delete(`/sap/Drafts(${docEntry})`);
+          cachedUnifiedApprovals = null;
+          return { success: true, action: 'delete_draft', data: delRes.data };
+        }
+      }
+      try {
+        const res = await api.post(`/sap/${endpoint}(${docEntry})/Cancel`, {});
+        cachedUnifiedApprovals = null;
+        return { success: true, action: 'cancel', data: res.data };
+      } catch (cancelErr: any) {
+        // Fallback to Close for SAP documents that only support Close (e.g. PurchaseRequests/Quotations in some states)
+        const closeRes = await api.post(`/sap/${endpoint}(${docEntry})/Close`, {});
+        cachedUnifiedApprovals = null;
+        return { success: true, action: 'close', data: closeRes.data };
+      }
+    } catch (error) {
+      return handleApiError(error, `cancelPurchaseDocument(${endpoint})`);
+    }
+  },
+
+  cancelPurchaseOrder: async (docEntry: number, isDraft = false) => {
+    return sapService.cancelPurchaseDocument('PurchaseOrders', docEntry, isDraft);
+  },
+
+  cancelPurchaseRequest: async (docEntry: number, isDraft = false) => {
+    return sapService.cancelPurchaseDocument('PurchaseRequests', docEntry, isDraft);
+  },
+
+  cancelPurchaseQuotation: async (docEntry: number, isDraft = false) => {
+    return sapService.cancelPurchaseDocument('PurchaseQuotations', docEntry, isDraft);
+  },
+
+  cancelPurchaseDownPayment: async (docEntry: number, isDraft = false) => {
+    return sapService.cancelPurchaseDocument('PurchaseDownPayments', docEntry, isDraft);
   },
 
   /**
@@ -4051,6 +4152,7 @@ export const sapService = {
   }) => {
     try {
       const response = await api.post('/approvals/decide', payload);
+      cachedUnifiedApprovals = null;
       return response.data;
     } catch (error) {
       return handleApiError(error, 'decideUnifiedApproval');
@@ -4064,6 +4166,7 @@ export const sapService = {
         userEmail,
         userName
       });
+      cachedUnifiedApprovals = null;
       return response.data;
     } catch (error) {
       return handleApiError(error, 'convertApprovedDraft');
@@ -4117,7 +4220,7 @@ export const sapService = {
       docNum: doc.DocNum || doc.DocEntry,
       typeLabel: inferTypeLabel(currentTypeHint || doc.DocObjectCode),
       date: doc.DocDate || doc.CreationDate,
-      partnerName: doc.CardName || doc.RequesterName || doc.CardCode || '-',
+      partnerName: sanitizeDisplayRequester([doc.CardName, doc.RequesterName, doc.CardCode], doc.RequesterEmail, '-'),
       total: Number(doc.DocTotal || 0),
       currency: doc.DocCurrency || 'R$',
       status: doc.DocumentStatus === 'bost_Close' || doc.Cancelled === 'tYES' ? 'Fechado' : 'Aberto',
@@ -4150,7 +4253,7 @@ export const sapService = {
                 docNum: bData.DocNum || bData.DocEntry,
                 typeLabel: inferTypeLabel(baseType),
                 date: bData.DocDate,
-                partnerName: bData.CardName || bData.RequesterName || bData.CardCode || '-',
+                partnerName: sanitizeDisplayRequester([bData.CardName, bData.RequesterName, bData.CardCode], bData.RequesterEmail, '-'),
                 total: Number(bData.DocTotal || 0),
                 currency: bData.DocCurrency || 'R$',
                 status: bData.DocumentStatus === 'bost_Close' ? 'Fechado' : 'Aberto'
@@ -4201,7 +4304,7 @@ export const sapService = {
               docNum: rDoc.DocNum || rDoc.DocEntry,
               typeLabel: 'Solicitação de Compra',
               date: rDoc.DocDate,
-              partnerName: rDoc.RequesterName || rDoc.Requester || '-',
+              partnerName: sanitizeDisplayRequester([rDoc.RequesterName, rDoc.Requester], rDoc.RequesterEmail, '-'),
               total: Number(rDoc.DocTotal || 0),
               currency: rDoc.DocCurrency || 'R$',
               status: rDoc.DocumentStatus === 'bost_Close' ? 'Fechado' : 'Aberto'
@@ -4236,7 +4339,7 @@ export const sapService = {
                   docNum: tDoc.DocNum || tDoc.DocEntry,
                   typeLabel: col.label,
                   date: tDoc.DocDate,
-                  partnerName: tDoc.CardName || tDoc.RequesterName || tDoc.CardCode || '-',
+                  partnerName: sanitizeDisplayRequester([tDoc.CardName, tDoc.RequesterName, tDoc.CardCode], tDoc.RequesterEmail, '-'),
                   total: Number(tDoc.DocTotal || 0),
                   currency: tDoc.DocCurrency || 'R$',
                   status: tDoc.DocumentStatus === 'bost_Close' ? 'Fechado' : 'Aberto'

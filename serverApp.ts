@@ -20,6 +20,8 @@ import {
   acquireConversionLock,
   releaseConversionLock,
   isEmailAuthorizedForStage,
+  isServiceAccountName,
+  resolveRealPersonName,
   PortalApprovalRecord,
   PortalApprovalLine
 } from './serverApprovalEngine';
@@ -730,6 +732,11 @@ apiRouter.post('/approvals/create-draft', async (req, res) => {
       : (meta.objType === '1470000113' ? 'oPurchaseRequest' : meta.docObjectCode);
 
     const resolvedBpl = Number(payload.BPL_IDAssignedToInvoice || payload.BPLID || payload.BPLId || 1);
+    const resolvedAuthorEmail = String(userEmail || payload.RequesterEmail || '').trim();
+    const resolvedAuthorName = resolveRealPersonName(
+      [userName, payload.RequesterName],
+      resolvedAuthorEmail
+    );
 
     const draftPayload: any = {
       ...payload,
@@ -740,6 +747,8 @@ apiRouter.post('/approvals/create-draft', async (req, res) => {
       DocDueDate: String(payload.DocDueDate || resolvedReqDate).split('T')[0],
       TaxDate: String(payload.TaxDate || payload.DocDate || fallbackToday).split('T')[0],
       RequriedDate: resolvedReqDate,
+      ...(resolvedAuthorEmail ? { RequesterEmail: resolvedAuthorEmail } : {}),
+      ...(resolvedAuthorName ? { RequesterName: resolvedAuthorName } : {}),
       Comments: payload.Comments
         ? (payload.Comments.includes('[PORTAL DE COMPRAS]') ? payload.Comments : `[PORTAL DE COMPRAS] ${payload.Comments}`)
         : '[PORTAL DE COMPRAS]'
@@ -753,6 +762,14 @@ apiRouter.post('/approvals/create-draft', async (req, res) => {
     // For Purchase Requests without BP, do not pass PaymentMethod if it is not linked
     if (meta.objType === '1470000113' && !draftPayload.CardCode) {
       delete draftPayload.PaymentMethod;
+    }
+
+    // For Purchase Down Payments (ODPO - 204), ensure DownPaymentType and DownPaymentPercentage are set
+    if (meta.objType === '204') {
+      if (!draftPayload.DownPaymentType) draftPayload.DownPaymentType = 'dptInvoice';
+      if (draftPayload.DownPaymentPercentage === undefined || draftPayload.DownPaymentPercentage === null) {
+        draftPayload.DownPaymentPercentage = 100;
+      }
     }
 
     // Default branch warehouse mapping
@@ -818,17 +835,33 @@ apiRouter.post('/approvals/create-draft', async (req, res) => {
 
     // Register line-by-line approval record with exact target ObjType and DocObjectCode
     const targetDbName = auth.companyDB || normalizeCompany((req.headers['x-sap-company'] as string) || req.cookies['B1COMPANYDB']);
+    const sanitizedDraftData = { ...draftData };
+    if (resolvedAuthorName) {
+      if (isServiceAccountName(sanitizedDraftData.RequesterName) || !sanitizedDraftData.RequesterName) {
+        sanitizedDraftData.RequesterName = resolvedAuthorName;
+      }
+      if (isServiceAccountName(sanitizedDraftData.Requester)) {
+        sanitizedDraftData.Requester = resolvedAuthorName;
+      }
+      if (isServiceAccountName(sanitizedDraftData.CardName)) {
+        sanitizedDraftData.CardName = resolvedAuthorName;
+      }
+    }
+    if (resolvedAuthorEmail && !sanitizedDraftData.RequesterEmail) {
+      sanitizedDraftData.RequesterEmail = resolvedAuthorEmail;
+    }
+
     const record = registerPortalDraftApproval({
       draftDocEntry,
-      draftDocNum: draftData.DocNum || draftDocEntry,
+      draftDocNum: sanitizedDraftData.DocNum || draftDocEntry,
       objectType: meta.objType,
       docObjectCode: meta.docObjectCode,
       companyDB: targetDbName,
-      authorEmail: userEmail || payload.RequesterEmail || '',
-      authorName: userName || payload.RequesterName || '',
-      headerData: { ...draftData, ...payload, DocObjectCode: meta.docObjectCode, ObjectType: meta.objType },
-      rawLines: Array.isArray(draftData.DocumentLines) && draftData.DocumentLines.length > 0 ? draftData.DocumentLines : payload.DocumentLines || [],
-      draftPayload: { ...draftPayload, ...draftData, DocObjectCode: meta.docObjectCode, ObjectType: meta.objType }
+      authorEmail: resolvedAuthorEmail,
+      authorName: resolvedAuthorName,
+      headerData: { ...sanitizedDraftData, ...payload, RequesterName: resolvedAuthorName || sanitizedDraftData.RequesterName, RequesterEmail: resolvedAuthorEmail || sanitizedDraftData.RequesterEmail, DocObjectCode: meta.docObjectCode, ObjectType: meta.objType },
+      rawLines: Array.isArray(sanitizedDraftData.DocumentLines) && sanitizedDraftData.DocumentLines.length > 0 ? sanitizedDraftData.DocumentLines : payload.DocumentLines || [],
+      draftPayload: { ...draftPayload, ...sanitizedDraftData, RequesterName: resolvedAuthorName || sanitizedDraftData.RequesterName, RequesterEmail: resolvedAuthorEmail || sanitizedDraftData.RequesterEmail, DocObjectCode: meta.docObjectCode, ObjectType: meta.objType }
     });
 
     res.json({
@@ -874,13 +907,72 @@ apiRouter.patch('/approvals/draft/:draftEntry', async (req, res) => {
     const auth = await doSapLogin(req, res);
     const sapConfig = getSapConfig(req);
 
+    const targetDocObjectCode = meta.objType === '540000006'
+      ? '540000006'
+      : (meta.objType === '1470000113' ? 'oPurchaseRequest' : meta.docObjectCode);
+
+    const now = new Date();
+    const fallbackToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const resolvedBpl = Number(payload.BPL_IDAssignedToInvoice || payload.BPLID || payload.BPLId || existing?.bplId || 1);
+    const defaultWarehouseByBpl: Record<number, string> = { 1: 'MT_01', 3: 'MC_01', 4: 'PB_01' };
+    const branchDefaultWhs = defaultWarehouseByBpl[resolvedBpl] || (resolvedBpl === 3 ? 'MC_01' : 'MT_01');
+
     const patchBody: any = {
       ...payload,
-      DocObjectCode: meta.docObjectCode
+      DocObjectCode: targetDocObjectCode
     };
     delete patchBody.ObjectType;
     delete patchBody.Project;
     delete patchBody.ProjectCode;
+    delete patchBody.DocEntry;
+    delete patchBody.DocNum;
+    delete patchBody.DocumentStatus;
+    delete patchBody.CreationDate;
+    delete patchBody.UpdateDate;
+    delete patchBody._isDraft;
+    delete patchBody._asDraft;
+    delete patchBody._standaloneDraft;
+    delete patchBody._approvalStatus;
+    delete patchBody.DraftDocEntry;
+    delete patchBody.DraftObjectType;
+    delete patchBody.DraftTable;
+    delete patchBody.TargetTable;
+    delete patchBody.ReqDate;
+    delete patchBody.RequiredDate;
+
+    if (patchBody.DocDueDate) patchBody.DocDueDate = String(patchBody.DocDueDate).split('T')[0];
+    if (patchBody.DocDate) patchBody.DocDate = String(patchBody.DocDate).split('T')[0];
+    if (patchBody.TaxDate) patchBody.TaxDate = String(patchBody.TaxDate).split('T')[0];
+    if (patchBody.RequriedDate || patchBody.DocDueDate) {
+      patchBody.RequriedDate = String(patchBody.RequriedDate || patchBody.DocDueDate).split('T')[0];
+    }
+
+    if (meta.objType === '1470000113') {
+      if (!patchBody.CardCode) {
+        delete patchBody.CardCode;
+        delete patchBody.PaymentMethod;
+      }
+    }
+
+    if (Array.isArray(patchBody.DocumentLines)) {
+      const fallbackLineDate = String(patchBody.RequriedDate || patchBody.DocDueDate || patchBody.DocDate || fallbackToday).split('T')[0];
+      patchBody.DocumentLines = patchBody.DocumentLines.map((line: any) => {
+        if (!line) return line;
+        const copy = { ...line };
+        delete copy.ProjectCode;
+        delete copy.RequriedDate;
+        const lineReqDate = String(copy.RequiredDate || copy.ShipDate || fallbackLineDate).split('T')[0];
+        copy.RequiredDate = lineReqDate;
+        copy.ShipDate = String(copy.ShipDate || lineReqDate).split('T')[0];
+        if (!copy.CostingCode) copy.CostingCode = 'BR';
+        if (!copy.CostingCode2) copy.CostingCode2 = resolvedBpl === 3 ? 'MACAE' : 'MATRIZ';
+        if (!copy.CostingCode3) copy.CostingCode3 = 'OPER_OFF';
+        if (!copy.WarehouseCode || (resolvedBpl === 1 && copy.WarehouseCode.startsWith('MC_')) || (resolvedBpl === 3 && copy.WarehouseCode.startsWith('MT_'))) {
+          copy.WarehouseCode = branchDefaultWhs;
+        }
+        return copy;
+      });
+    }
 
     await axios.post(`${sapConfig.baseUrl}/Drafts(${draftEntry})`, patchBody, {
       httpsAgent: new https.Agent({ rejectUnauthorized: false }),
@@ -1427,126 +1519,12 @@ apiRouter.post('/approvals/decide', async (req, res) => {
 
       console.log(`[CONVERSION] Starting conversion of Draft(${docEntry}) to effective SAP document on database '${auth.companyDB || targetDb}'...`);
 
-      let convertedDocEntry: number | null = null;
-      let convertedDocNum: number | null = null;
-      let conversionMethod = 'DraftsService_SaveDraftToDocument';
-
-      // Pre-check & repair draft in SAP (e.g. ensure lines have warehouse assigned to draft branch & PaymentMethod is valid)
-      try {
-        const checkDraftRes = await axios.get(`${sapConfig.baseUrl}/Drafts(${docEntry})`, {
-          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-          headers: { 'Cookie': auth.cookieHeader, 'Accept': 'application/json' },
-          timeout: 15000
-        });
-        const currentDraft = checkDraftRes.data;
-        const draftBpl = Number(currentDraft?.BPL_IDAssignedToInvoice || currentDraft?.BPLID || 1);
-        const correctWhs = draftBpl === 3 ? 'MC_01' : (draftBpl === 4 ? 'PB_01' : 'MT_01');
-
-        let needsPatch = false;
-        const patchPayload: any = {};
-
-        // In Purchase Requests without BP, remove PaymentMethod if present
-        if (record.objectType === '1470000113' && !currentDraft.CardCode && currentDraft.PaymentMethod) {
-          patchPayload.PaymentMethod = null;
-          needsPatch = true;
-        }
-
-        if (Array.isArray(currentDraft.DocumentLines)) {
-          const patchedLines: any[] = [];
-          currentDraft.DocumentLines.forEach((dl: any) => {
-            if ((draftBpl === 1 && String(dl.WarehouseCode || '').startsWith('MC_')) ||
-                (draftBpl === 3 && String(dl.WarehouseCode || '').startsWith('MT_'))) {
-              patchedLines.push({ LineNum: dl.LineNum, WarehouseCode: correctWhs });
-            }
-          });
-          if (patchedLines.length > 0) {
-            patchPayload.DocumentLines = patchedLines;
-            needsPatch = true;
-          }
-        }
-
-        if (needsPatch) {
-          console.log(`[REPAIR DRAFT] Auto-patching Draft(${docEntry}) to align with branch ${draftBpl}...`, patchPayload);
-          await axios.patch(`${sapConfig.baseUrl}/Drafts(${docEntry})`, patchPayload, {
-            httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-            headers: { 'Cookie': auth.cookieHeader, 'Content-Type': 'application/json' },
-            timeout: 15000
-          });
-        }
-      } catch (patchErr: any) {
-        console.warn(`[REPAIR DRAFT WARNING] Could not pre-patch draft ${docEntry}:`, patchErr.message);
-      }
-
-      // Method 1: DraftsService_SaveDraftToDocument
-      try {
-        const convertRes = await axios.post(
-          `${sapConfig.baseUrl}/DraftsService_SaveDraftToDocument`,
-          {
-            Document: {
-              DocEntry: docEntry
-            }
-          },
-          {
-            httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-            headers: {
-              'Cookie': auth.cookieHeader,
-              'Content-Type': 'application/json',
-              'Accept': 'application/json'
-            },
-            timeout: 35000
-          }
-        );
-
-        if (convertRes.data) {
-          convertedDocEntry = Number(convertRes.data.DocEntry || convertRes.data.Document?.DocEntry || convertRes.data.DocNum);
-          convertedDocNum = Number(convertRes.data.DocNum || convertRes.data.Document?.DocNum || convertedDocEntry);
-          console.log(`[CONVERSION SUCCESS] Saved Draft ${docEntry} to effective document: DocEntry=${convertedDocEntry}, DocNum=${convertedDocNum}`);
-        }
-      } catch (saveDraftErr: any) {
-        console.warn(`[CONVERSION METHOD 1 FAILED] DraftsService_SaveDraftToDocument failed: ${saveDraftErr.message}. Trying Fallback Method 2...`);
-
-        // Fallback Method 2: Read Draft, POST to target collection (OPRQ, OPQT, OPOR, OPDN, ORPD, OPCH, ORPC, ODPO, OIPF), and close Draft
-        conversionMethod = 'Draft_Clone_And_Post';
-        const draftGetRes = await axios.get(`${sapConfig.baseUrl}/Drafts(${docEntry})`, {
-          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-          headers: { 'Cookie': auth.cookieHeader, 'Accept': 'application/json' },
-          timeout: 20000
-        });
-
-        const draftObj = draftGetRes.data;
-        const targetMeta = resolveMarketingObjectMeta(record.objectType, draftObj.DocObjectCode);
-        const targetEndpoint = targetMeta.serviceLayerEndpoint;
-
-        // Sanitize object for creation
-        const finalDocPayload = { ...draftObj };
-        delete finalDocPayload.DocEntry;
-        delete finalDocPayload.DocNum;
-        delete finalDocPayload.DocObjectCode;
-        delete finalDocPayload.ObjectType;
-        delete finalDocPayload.ApprovalTemplatesID;
-
-        const postDocRes = await axios.post(`${sapConfig.baseUrl}/${targetEndpoint}`, finalDocPayload, {
-          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-          headers: {
-            'Cookie': auth.cookieHeader,
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-          },
-          timeout: 35000
-        });
-
-        convertedDocEntry = Number(postDocRes.data?.DocEntry);
-        convertedDocNum = Number(postDocRes.data?.DocNum || convertedDocEntry);
-
-        // Close / cancel the original draft
-        try {
-          await axios.post(`${sapConfig.baseUrl}/Drafts(${docEntry})/Cancel`, {}, {
-            httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-            headers: { 'Cookie': auth.cookieHeader },
-            timeout: 10000
-          });
-        } catch {}
-      }
+      const { convertedDocEntry, convertedDocNum, conversionMethod } = await convertSapDraftToEffectiveDocument({
+        sapBaseUrl: sapConfig.baseUrl,
+        cookieHeader: auth.cookieHeader,
+        docEntry,
+        record
+      });
 
       record.convertedDocEntry = convertedDocEntry;
       record.convertedDocNum = convertedDocNum;
@@ -1554,9 +1532,12 @@ apiRouter.post('/approvals/decide', async (req, res) => {
       record.conversionMethod = conversionMethod;
       writePortalApprovalsStore(store);
 
+      const effectiveDocLabel = record.convertedDocNum || record.convertedDocEntry;
       return res.json({
         success: true,
-        message: `Todas as linhas aprovadas! Esboço ${docEntry} (ODRF 112) convertido com sucesso em ${record.objectTypeLabel || 'documento definitivo'} (${record.targetTable || 'SAP'} - ObjType ${record.objectType}).`,
+        message: effectiveDocLabel
+          ? `Todas as linhas aprovadas! Esboço ${docEntry} (ODRF 112) convertido com sucesso em ${record.objectTypeLabel || 'documento definitivo'} (${record.targetTable || 'SAP'} - ObjType ${record.objectType}) Nº ${effectiveDocLabel}.`
+          : `Todas as linhas aprovadas! Esboço ${docEntry} (ODRF 112) convertido com sucesso em ${record.objectTypeLabel || 'documento definitivo'} (${record.targetTable || 'SAP'} - ObjType ${record.objectType}).`,
         convertedDocEntry,
         convertedDocNum,
         conversionMethod,
@@ -1589,6 +1570,264 @@ apiRouter.post('/approvals/decide', async (req, res) => {
     });
   }
 });
+
+async function convertSapDraftToEffectiveDocument(params: {
+  sapBaseUrl: string;
+  cookieHeader: string;
+  docEntry: number;
+  record: PortalApprovalRecord;
+}): Promise<{
+  convertedDocEntry: number | null;
+  convertedDocNum: number | null;
+  conversionMethod: string;
+}> {
+  const { sapBaseUrl, cookieHeader, docEntry, record } = params;
+  const httpsAgent = new https.Agent({ rejectUnauthorized: false });
+
+  let convertedDocEntry: number | null = null;
+  let convertedDocNum: number | null = null;
+  let conversionMethod = 'DraftsService_SaveDraftToDocument';
+  let currentDraft: any = null;
+
+  // Pre-check & repair draft in SAP (e.g. ensure lines have warehouse assigned to draft branch & PaymentMethod is valid)
+  try {
+    const checkDraftRes = await axios.get(`${sapBaseUrl}/Drafts(${docEntry})`, {
+      httpsAgent,
+      headers: { 'Cookie': cookieHeader, 'Accept': 'application/json' },
+      timeout: 15000
+    });
+    currentDraft = checkDraftRes.data;
+    const draftBpl = Number(currentDraft?.BPL_IDAssignedToInvoice || currentDraft?.BPLID || 1);
+    const correctWhs = draftBpl === 3 ? 'MC_01' : (draftBpl === 4 ? 'PB_01' : 'MT_01');
+
+    let needsPatch = false;
+    const patchPayload: any = {};
+
+    // In Purchase Requests without BP, remove PaymentMethod if present
+    if (String(record.objectType) === '1470000113' && !currentDraft.CardCode && currentDraft.PaymentMethod) {
+      patchPayload.PaymentMethod = null;
+      needsPatch = true;
+    }
+
+    if (Array.isArray(currentDraft.DocumentLines)) {
+      const patchedLines: any[] = [];
+      currentDraft.DocumentLines.forEach((dl: any) => {
+        if ((draftBpl === 1 && String(dl.WarehouseCode || '').startsWith('MC_')) ||
+            (draftBpl === 3 && String(dl.WarehouseCode || '').startsWith('MT_'))) {
+          patchedLines.push({ LineNum: dl.LineNum, WarehouseCode: correctWhs });
+        }
+      });
+      if (patchedLines.length > 0) {
+        patchPayload.DocumentLines = patchedLines;
+        needsPatch = true;
+      }
+    }
+
+    if (needsPatch) {
+      console.log(`[REPAIR DRAFT] Auto-patching Draft(${docEntry}) to align with branch ${draftBpl}...`, patchPayload);
+      await axios.patch(`${sapBaseUrl}/Drafts(${docEntry})`, patchPayload, {
+        httpsAgent,
+        headers: { 'Cookie': cookieHeader, 'Content-Type': 'application/json' },
+        timeout: 15000
+      });
+    }
+  } catch (patchErr: any) {
+    console.warn(`[REPAIR DRAFT WARNING] Could not pre-patch draft ${docEntry}:`, patchErr.message);
+  }
+
+  const targetMeta = resolveMarketingObjectMeta(record.objectType, currentDraft?.DocObjectCode || record.docObjectCode);
+  const targetEndpoint = targetMeta.serviceLayerEndpoint;
+
+  // Capture latest DocEntry in target collection BEFORE calling SaveDraftToDocument
+  // because SAP Service Layer returns HTTP 204 No Content (empty body) on SaveDraftToDocument
+  let maxDocEntryBefore = 0;
+  if (targetEndpoint && targetEndpoint !== 'Drafts') {
+    try {
+      const latestBeforeRes = await axios.get(
+        `${sapBaseUrl}/${targetEndpoint}?$orderby=DocEntry desc&$top=1`,
+        {
+          httpsAgent,
+          headers: { 'Cookie': cookieHeader, 'Accept': 'application/json' },
+          timeout: 15000
+        }
+      );
+      const latestList = latestBeforeRes.data?.value || [];
+      if (latestList.length > 0) {
+        const entryVal = latestList[0]?.DocEntry ?? latestList[0]?.LandedCostNumber;
+        if (entryVal) {
+          maxDocEntryBefore = Number(entryVal) || 0;
+        }
+      }
+    } catch (preErr: any) {
+      console.warn(`[CONVERSION] Could not fetch max DocEntry before SaveDraftToDocument on ${targetEndpoint}:`, preErr.message);
+    }
+  }
+
+  // Method 1: DraftsService_SaveDraftToDocument
+  try {
+    const convertRes = await axios.post(
+      `${sapBaseUrl}/DraftsService_SaveDraftToDocument`,
+      {
+        Document: {
+          DocEntry: docEntry
+        }
+      },
+      {
+        httpsAgent,
+        headers: {
+          'Cookie': cookieHeader,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        timeout: 35000
+      }
+    );
+
+    // 1) Try reading DocEntry/DocNum from response body (some SAP versions return JSON)
+    if (convertRes.data && typeof convertRes.data === 'object') {
+      const rawEntry = convertRes.data.DocEntry ?? convertRes.data.Document?.DocEntry;
+      const rawNum = convertRes.data.DocNum ?? convertRes.data.Document?.DocNum;
+      if (rawEntry && Number.isFinite(Number(rawEntry)) && Number(rawEntry) > 0) {
+        convertedDocEntry = Number(rawEntry);
+        convertedDocNum = (rawNum && Number.isFinite(Number(rawNum)) && Number(rawNum) > 0)
+          ? Number(rawNum)
+          : convertedDocEntry;
+      }
+    }
+
+    // 2) Try reading DocEntry from Location header if present
+    if (!convertedDocEntry && convertRes.headers?.location) {
+      const locMatch = String(convertRes.headers.location).match(/\((\d+)\)/);
+      if (locMatch) {
+        convertedDocEntry = Number(locMatch[1]);
+      }
+    }
+
+    // 3) Standard SAP B1 Service Layer behavior: 204 No Content with empty body.
+    // Query the target endpoint WITHOUT $select (so PurchaseRequests, LandedCosts, etc. never fail on missing fields like CardCode).
+    if (!convertedDocEntry && targetEndpoint && targetEndpoint !== 'Drafts') {
+      try {
+        let candidates: any[] = [];
+        const filterParam = maxDocEntryBefore > 0 ? `&$filter=DocEntry gt ${maxDocEntryBefore}` : '';
+        try {
+          const afterRes = await axios.get(
+            `${sapBaseUrl}/${targetEndpoint}?$orderby=DocEntry desc&$top=10${filterParam}`,
+            {
+              httpsAgent,
+              headers: { 'Cookie': cookieHeader, 'Accept': 'application/json' },
+              timeout: 15000
+            }
+          );
+          candidates = afterRes.data?.value || [];
+        } catch (filterErr: any) {
+          // Fallback without $filter in case endpoint (e.g. LandedCosts) does not support DocEntry filter
+          const fallbackRes = await axios.get(
+            `${sapBaseUrl}/${targetEndpoint}?$orderby=DocEntry desc&$top=10`,
+            {
+              httpsAgent,
+              headers: { 'Cookie': cookieHeader, 'Accept': 'application/json' },
+              timeout: 15000
+            }
+          );
+          const allRecent: any[] = fallbackRes.data?.value || [];
+          candidates = maxDocEntryBefore > 0
+            ? allRecent.filter(c => Number(c.DocEntry ?? c.LandedCostNumber ?? 0) > maxDocEntryBefore)
+            : allRecent;
+        }
+
+        if (candidates.length > 0) {
+          const expectedCardCode = String(currentDraft?.CardCode || record.cardCode || '').trim();
+          const expectedBpl = Number(currentDraft?.BPL_IDAssignedToInvoice || record.bplId || 0);
+          const expectedTotal = Number(currentDraft?.DocTotal ?? record.docTotal ?? NaN);
+          const expectedComments = String(currentDraft?.Comments || '').trim();
+          const expectedEmail = String(currentDraft?.RequesterEmail || record.authorEmail || '').trim().toLowerCase();
+
+          const matched = candidates.find(c => {
+            const cardOk = !expectedCardCode || !c.CardCode || String(c.CardCode).trim() === expectedCardCode;
+            const bplOk = !expectedBpl || !c.BPL_IDAssignedToInvoice || Number(c.BPL_IDAssignedToInvoice) === expectedBpl;
+            const totalOk = !Number.isFinite(expectedTotal) || !Number(c.DocTotal) || Math.abs(Number(c.DocTotal) - expectedTotal) < 0.05;
+            const commentsOk = !expectedComments || !c.Comments || String(c.Comments).trim() === expectedComments;
+            const emailOk = !expectedEmail || !c.RequesterEmail || String(c.RequesterEmail).trim().toLowerCase() === expectedEmail;
+            return cardOk && bplOk && totalOk && commentsOk && emailOk;
+          }) || candidates.find(c => {
+            const cardOk = !expectedCardCode || !c.CardCode || String(c.CardCode).trim() === expectedCardCode;
+            const bplOk = !expectedBpl || !c.BPL_IDAssignedToInvoice || Number(c.BPL_IDAssignedToInvoice) === expectedBpl;
+            return cardOk && bplOk;
+          }) || candidates[0];
+
+          const resolvedEntry = Number(matched?.DocEntry ?? matched?.LandedCostNumber);
+          if (Number.isFinite(resolvedEntry) && resolvedEntry > 0) {
+            convertedDocEntry = resolvedEntry;
+            convertedDocNum = Number(matched?.DocNum ?? matched?.LandedCostNumber ?? resolvedEntry) || resolvedEntry;
+          }
+        }
+      } catch (afterErr: any) {
+        console.warn(`[CONVERSION] Could not resolve effective document in ${targetEndpoint} after SaveDraftToDocument:`, afterErr.message);
+      }
+    }
+
+    // If we got DocEntry from Location header without DocNum, fetch DocNum
+    if (convertedDocEntry && !convertedDocNum && targetEndpoint && targetEndpoint !== 'Drafts') {
+      try {
+        const docRes = await axios.get(
+          `${sapBaseUrl}/${targetEndpoint}(${convertedDocEntry})?$select=DocEntry,DocNum`,
+          {
+            httpsAgent,
+            headers: { 'Cookie': cookieHeader, 'Accept': 'application/json' },
+            timeout: 10000
+          }
+        );
+        convertedDocNum = Number(docRes.data?.DocNum || convertedDocEntry);
+      } catch {
+        convertedDocNum = convertedDocEntry;
+      }
+    }
+
+    console.log(`[CONVERSION SUCCESS] Saved Draft ${docEntry} to ${targetEndpoint}: DocEntry=${convertedDocEntry}, DocNum=${convertedDocNum}`);
+  } catch (saveDraftErr: any) {
+    console.warn(`[CONVERSION METHOD 1 FAILED] DraftsService_SaveDraftToDocument failed: ${saveDraftErr.message}. Trying Fallback Method 2...`);
+    conversionMethod = 'Draft_Clone_And_Post';
+
+    const draftObj = currentDraft || (await axios.get(`${sapBaseUrl}/Drafts(${docEntry})`, {
+      httpsAgent,
+      headers: { 'Cookie': cookieHeader, 'Accept': 'application/json' },
+      timeout: 20000
+    })).data;
+
+    const fallbackMeta = resolveMarketingObjectMeta(record.objectType, draftObj.DocObjectCode);
+    const fallbackEndpoint = fallbackMeta.serviceLayerEndpoint;
+
+    const finalDocPayload = { ...draftObj };
+    delete finalDocPayload.DocEntry;
+    delete finalDocPayload.DocNum;
+    delete finalDocPayload.DocObjectCode;
+    delete finalDocPayload.ObjectType;
+    delete finalDocPayload.ApprovalTemplatesID;
+
+    const postDocRes = await axios.post(`${sapBaseUrl}/${fallbackEndpoint}`, finalDocPayload, {
+      httpsAgent,
+      headers: {
+        'Cookie': cookieHeader,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      timeout: 35000
+    });
+
+    convertedDocEntry = Number(postDocRes.data?.DocEntry) || null;
+    convertedDocNum = Number(postDocRes.data?.DocNum || convertedDocEntry) || null;
+
+    try {
+      await axios.post(`${sapBaseUrl}/Drafts(${docEntry})/Cancel`, {}, {
+        httpsAgent,
+        headers: { 'Cookie': cookieHeader },
+        timeout: 10000
+      });
+    } catch {}
+  }
+
+  return { convertedDocEntry, convertedDocNum, conversionMethod };
+}
 
 // 5.1 Convert Approved Draft to Effective SAP Document (Manual Trigger by Author or Authorized User)
 apiRouter.post('/approvals/convert-draft', async (req, res) => {
@@ -1640,119 +1879,12 @@ apiRouter.post('/approvals/convert-draft', async (req, res) => {
 
     console.log(`[MANUAL CONVERSION] Author ${userEmail} converting Approved Draft(${docEntry}) to effective SAP document...`);
 
-    let convertedDocEntry: number | null = null;
-    let convertedDocNum: number | null = null;
-    let conversionMethod = 'DraftsService_SaveDraftToDocument';
-
-    // Auto-patch draft to ensure Warehouse and PaymentMethod match rules
-    try {
-      const checkDraftRes = await axios.get(`${sapConfig.baseUrl}/Drafts(${docEntry})`, {
-        httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-        headers: { 'Cookie': auth.cookieHeader, 'Accept': 'application/json' },
-        timeout: 15000
-      });
-      const currentDraft = checkDraftRes.data;
-      const draftBpl = Number(currentDraft?.BPL_IDAssignedToInvoice || currentDraft?.BPLID || 1);
-      const correctWhs = draftBpl === 3 ? 'MC_01' : (draftBpl === 4 ? 'PB_01' : 'MT_01');
-
-      let needsPatch = false;
-      const patchPayload: any = {};
-
-      if (record.objectType === '1470000113' && !currentDraft.CardCode && currentDraft.PaymentMethod) {
-        patchPayload.PaymentMethod = null;
-        needsPatch = true;
-      }
-
-      if (Array.isArray(currentDraft.DocumentLines)) {
-        const patchedLines: any[] = [];
-        currentDraft.DocumentLines.forEach((dl: any) => {
-          if ((draftBpl === 1 && String(dl.WarehouseCode || '').startsWith('MC_')) ||
-              (draftBpl === 3 && String(dl.WarehouseCode || '').startsWith('MT_'))) {
-            patchedLines.push({ LineNum: dl.LineNum, WarehouseCode: correctWhs });
-          }
-        });
-        if (patchedLines.length > 0) {
-          patchPayload.DocumentLines = patchedLines;
-          needsPatch = true;
-        }
-      }
-
-      if (needsPatch) {
-        await axios.patch(`${sapConfig.baseUrl}/Drafts(${docEntry})`, patchPayload, {
-          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-          headers: { 'Cookie': auth.cookieHeader, 'Content-Type': 'application/json' },
-          timeout: 15000
-        });
-      }
-    } catch (patchErr: any) {
-      console.warn('Pre-patch check warning before manual conversion:', patchErr.message);
-    }
-
-    // Method 1: DraftsService_SaveDraftToDocument
-    try {
-      const convertRes = await axios.post(
-        `${sapConfig.baseUrl}/DraftsService_SaveDraftToDocument`,
-        {
-          Document: {
-            DocEntry: docEntry
-          }
-        },
-        {
-          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-          headers: {
-            'Cookie': auth.cookieHeader,
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-          },
-          timeout: 35000
-        }
-      );
-
-      if (convertRes.data) {
-        convertedDocEntry = Number(convertRes.data.DocEntry || convertRes.data.Document?.DocEntry || convertRes.data.DocNum);
-        convertedDocNum = Number(convertRes.data.DocNum || convertRes.data.Document?.DocNum || convertedDocEntry);
-      }
-    } catch (saveDraftErr: any) {
-      console.warn(`DraftsService_SaveDraftToDocument failed, attempting fallback POST: ${saveDraftErr.message}`);
-      conversionMethod = 'Draft_Clone_And_Post';
-      const draftGetRes = await axios.get(`${sapConfig.baseUrl}/Drafts(${docEntry})`, {
-        httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-        headers: { 'Cookie': auth.cookieHeader, 'Accept': 'application/json' },
-        timeout: 20000
-      });
-
-      const draftObj = draftGetRes.data;
-      const targetMeta = resolveMarketingObjectMeta(record.objectType, draftObj.DocObjectCode);
-      const targetEndpoint = targetMeta.serviceLayerEndpoint;
-
-      const finalDocPayload = { ...draftObj };
-      delete finalDocPayload.DocEntry;
-      delete finalDocPayload.DocNum;
-      delete finalDocPayload.DocObjectCode;
-      delete finalDocPayload.ObjectType;
-      delete finalDocPayload.ApprovalTemplatesID;
-
-      const postDocRes = await axios.post(`${sapConfig.baseUrl}/${targetEndpoint}`, finalDocPayload, {
-        httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-        headers: {
-          'Cookie': auth.cookieHeader,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        },
-        timeout: 35000
-      });
-
-      convertedDocEntry = Number(postDocRes.data?.DocEntry);
-      convertedDocNum = Number(postDocRes.data?.DocNum || convertedDocEntry);
-
-      try {
-        await axios.post(`${sapConfig.baseUrl}/Drafts(${docEntry})/Cancel`, {}, {
-          httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-          headers: { 'Cookie': auth.cookieHeader },
-          timeout: 10000
-        });
-      } catch {}
-    }
+    const { convertedDocEntry, convertedDocNum, conversionMethod } = await convertSapDraftToEffectiveDocument({
+      sapBaseUrl: sapConfig.baseUrl,
+      cookieHeader: auth.cookieHeader,
+      docEntry,
+      record
+    });
 
     record.convertedDocEntry = convertedDocEntry;
     record.convertedDocNum = convertedDocNum;
@@ -1760,9 +1892,12 @@ apiRouter.post('/approvals/convert-draft', async (req, res) => {
     record.conversionMethod = conversionMethod;
     writePortalApprovalsStore(store);
 
+    const effectiveDocLabel = record.convertedDocNum || record.convertedDocEntry;
     return res.json({
       success: true,
-      message: `Esboço #${docEntry} efetivado com sucesso no SAP pelo solicitante! Número do Documento Efetivo: ${record.convertedDocNum || record.convertedDocEntry}`,
+      message: effectiveDocLabel
+        ? `Esboço #${docEntry} efetivado com sucesso no SAP pelo solicitante! Número do Documento Efetivo: ${effectiveDocLabel}`
+        : `Esboço #${docEntry} efetivado com sucesso no SAP pelo solicitante!`,
       convertedDocEntry,
       convertedDocNum,
       conversionMethod,
@@ -1850,6 +1985,47 @@ apiRouter.all('/sap/*', async (req, res) => {
     body = { ...body };
     delete body.Project;
     delete body.ProjectCode;
+    delete body._isDraft;
+    delete body._asDraft;
+    delete body._standaloneDraft;
+    delete body._approvalStatus;
+    delete body.DraftDocEntry;
+    delete body.DraftObjectType;
+    delete body.DraftTable;
+    delete body.TargetTable;
+
+    // On PATCH of effective marketing documents (not Drafts), strip SAP immutable header fields (prevents ODBC -1029)
+    if (method === 'PATCH' && !endpoint.startsWith('Drafts')) {
+      delete body.DocEntry;
+      delete body.DocNum;
+      delete body.DocObjectCode;
+      delete body.DocumentStatus;
+      delete body.CreationDate;
+      delete body.UpdateDate;
+      delete body.BPL_IDAssignedToInvoice;
+      delete body.BPLID;
+      delete body.BPLId;
+      delete body.CardCode;
+      delete body.DocDate;
+      if (endpoint.startsWith('PurchaseRequests')) {
+        delete body.PaymentMethod;
+        delete body.CardName;
+      }
+      if (endpoint.startsWith('PurchaseDownPayments')) {
+        // Posted Down Payments (ODPO) lock line Qty/Price in SAP accounting; keep header fields editable
+        delete body.DocumentLines;
+        delete body.DownPaymentType;
+        delete body.DownPaymentPercentage;
+      }
+    }
+
+    if (endpoint.startsWith('PurchaseDownPayments') && method === 'POST') {
+      if (!body.DownPaymentType) body.DownPaymentType = 'dptInvoice';
+      if (body.DownPaymentPercentage === undefined || body.DownPaymentPercentage === null) {
+        body.DownPaymentPercentage = 100;
+      }
+    }
+
     if (endpoint.startsWith('Drafts') && (body.DocObjectCode || body.ObjectType)) {
       const resolvedDraftMeta = resolveMarketingObjectMeta(body.ObjectType, body.DocObjectCode);
       if (resolvedDraftMeta.objType === '540000006') {
@@ -2056,6 +2232,72 @@ apiRouter.all('/sap/*', async (req, res) => {
         updatePortalDraftApproval(matchedDraftEntry, body);
       }
     }
+    const sanitizeDocumentDisplayFields = (
+      doc: any,
+      approvalsByConverted: Map<number, PortalApprovalRecord>,
+      approvalsByDraft: Map<number, PortalApprovalRecord>
+    ) => {
+      if (!doc || typeof doc !== 'object') return doc;
+      const docEntryNum = Number(doc.DocEntry || 0);
+      const matchedRec = approvalsByConverted.get(docEntryNum) || approvalsByDraft.get(docEntryNum);
+      const email = String(doc.RequesterEmail || matchedRec?.authorEmail || '').trim();
+      const resolvedName = resolveRealPersonName(
+        [matchedRec?.authorName, doc.RequesterName, doc.Requester, doc.CardName],
+        email
+      );
+
+      if (resolvedName) {
+        if (isServiceAccountName(doc.RequesterName) || (!doc.RequesterName && (email || matchedRec))) {
+          doc.RequesterName = resolvedName;
+        }
+        if (isServiceAccountName(doc.Requester)) {
+          doc.Requester = resolvedName;
+        }
+        if (isServiceAccountName(doc.CardName)) {
+          doc.CardName = resolvedName;
+        }
+      } else {
+        if (isServiceAccountName(doc.RequesterName)) doc.RequesterName = '';
+        if (isServiceAccountName(doc.Requester)) doc.Requester = '';
+        if (isServiceAccountName(doc.CardName)) doc.CardName = '';
+      }
+
+      if (!doc.RequesterEmail && email) {
+        doc.RequesterEmail = email;
+      }
+      return doc;
+    };
+
+    const isMarketingDocEndpoint =
+      endpoint.startsWith('PurchaseRequests') ||
+      endpoint.startsWith('PurchaseQuotations') ||
+      endpoint.startsWith('PurchaseOrders') ||
+      endpoint.startsWith('PurchaseDeliveryNotes') ||
+      endpoint.startsWith('PurchaseReturns') ||
+      endpoint.startsWith('PurchaseInvoices') ||
+      endpoint.startsWith('PurchaseCreditNotes') ||
+      endpoint.startsWith('PurchaseDownPayments') ||
+      endpoint.startsWith('LandedCosts') ||
+      endpoint.startsWith('Drafts');
+
+    if (isMarketingDocEndpoint && response.data && typeof response.data === 'object') {
+      const store = readPortalApprovalsStore();
+      const approvalsByConverted = new Map<number, PortalApprovalRecord>();
+      const approvalsByDraft = new Map<number, PortalApprovalRecord>();
+      for (const rec of store) {
+        if (rec.convertedDocEntry) approvalsByConverted.set(Number(rec.convertedDocEntry), rec);
+        if (rec.draftDocEntry) approvalsByDraft.set(Number(rec.draftDocEntry), rec);
+      }
+
+      if (Array.isArray(response.data.value)) {
+        response.data.value = response.data.value.map((item: any) =>
+          sanitizeDocumentDisplayFields(item, approvalsByConverted, approvalsByDraft)
+        );
+      } else if (response.data.DocEntry !== undefined || response.data.RequesterName !== undefined || response.data.CardName !== undefined) {
+        sanitizeDocumentDisplayFields(response.data, approvalsByConverted, approvalsByDraft);
+      }
+    }
+
     res.json(response.data);
   } catch (error: any) {
     const errorData = error.response?.data;

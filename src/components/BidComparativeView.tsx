@@ -35,7 +35,7 @@ import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { sapService } from '../services/sapService';
+import { sapService, sanitizeDisplayRequester } from '../services/sapService';
 
 export interface BidItem {
   id: string;
@@ -347,7 +347,7 @@ export function BidComparativeView({
       setBidData(prev => ({
         ...prev,
         reqNumber: String(req.DocNum || req.DocEntry),
-        requester: req.RequesterEmail || req.Requester || prev.requester,
+        requester: sanitizeDisplayRequester([req.RequesterName, req.Requester], req.RequesterEmail, prev.requester),
         items: importedItems,
         suppliers: updatedSuppliers
       }));

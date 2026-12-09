@@ -87,7 +87,7 @@ import {
   sendPasswordResetEmail,
   signOut
 } from 'firebase/auth';
-import { sapService, normalizeSapCompany, resolveSapFinancialProject, getDocumentWO, calculateUDataPgtoFromPymntGroup } from './services/sapService';
+import { sapService, normalizeSapCompany, resolveSapFinancialProject, getDocumentWO, calculateUDataPgtoFromPymntGroup, sanitizeDisplayRequester, isSapServiceUser } from './services/sapService';
 import { matchPartnerQuery } from './utils/taxUtils';
 import { calculatePersonnelCost, calculateNormalDiarias, calculateDaysBetween, calculateRentalCost, parseDecimalInput } from './utils/costCalculations';
 import { DecimalInput } from './components/DecimalInput';
@@ -2440,7 +2440,7 @@ export default function App() {
                 <Input
                   value={sapConfig.user}
                   onChange={(e) => setSapConfig({ ...sapConfig, user: e.target.value })}
-                  placeholder="B1i"
+                  placeholder="Usuário de Integração"
                   className="rounded-none border-evo-bg text-xs font-bold"
                 />
               </div>
@@ -3173,7 +3173,7 @@ function DashboardView({
                                   {isOrder ? <TrendingUp className="w-3.5 h-3.5" /> : <FileText className="w-3.5 h-3.5" />}
                                 </div>
                                 <div>
-                                  <p className="text-xs font-black uppercase text-evo-dark">{doc.CardName || doc.RequesterName || `Fornecedor #${doc.CardCode || doc.DocNum || doc.DocEntry}`}</p>
+                                  <p className="text-xs font-black uppercase text-evo-dark">{sanitizeDisplayRequester([doc.CardName, doc.RequesterName], doc.RequesterEmail, `Fornecedor #${doc.CardCode || doc.DocNum || doc.DocEntry}`)}</p>
                                   <p className="text-[9px] font-bold text-evo-dark/40 uppercase tracking-wider">{isOrder ? 'Pedido de Compra' : 'Solicitação de Compra'} #{doc.DocNum || doc.DocEntry}</p>
                                 </div>
                               </div>
@@ -3247,7 +3247,7 @@ function DashboardView({
                         <div>
                           <p className="text-[11px] font-black uppercase tracking-tight text-evo-dark">Ref. #{activity.DocNum || activity.DocEntry}</p>
                           <p className="text-[9px] font-bold text-evo-teal/60 uppercase tracking-widest truncate max-w-[200px]">
-                            {activity.CardName || activity.RequesterName || activity.U_NomeColaborador || activity.U_Imovel || '-'}
+                            {sanitizeDisplayRequester([activity.CardName, activity.RequesterName, activity.U_NomeColaborador, activity.U_Imovel], activity.RequesterEmail, '-')}
                           </p>
                           <p className="text-[9px] font-bold text-evo-dark/30 uppercase tracking-widest">
                             {new Date(activity.DocDate || activity.CreationDate || 0).toLocaleDateString('pt-BR')}
@@ -3346,7 +3346,11 @@ function CreateOrderView({
   userEmail,
   allowAttachments = true,
   initialFromRequest = null,
-  onClearInitialRequest
+  onClearInitialRequest,
+  editingDoc = null,
+  onUpdate,
+  onCancelEdit,
+  onSavedEdit
 }: {
   key?: string,
   title?: string,
@@ -3354,8 +3358,14 @@ function CreateOrderView({
   userEmail?: string,
   allowAttachments?: boolean,
   initialFromRequest?: any,
-  onClearInitialRequest?: () => void
+  onClearInitialRequest?: () => void,
+  editingDoc?: any,
+  onUpdate?: (docEntry: number, data: any, isDraft?: boolean, email?: string) => Promise<any>,
+  onCancelEdit?: () => void,
+  onSavedEdit?: (updatedDoc?: any) => void
 }) {
+  const isEditing = Boolean(editingDoc?.DocEntry);
+  const isEditingDraft = Boolean(editingDoc?._isDraft);
   const [supplierSearch, setSupplierSearch] = useState('');
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [selectedSupplier, setSelectedSupplier] = useState<any>(null);
@@ -3498,6 +3508,75 @@ function CreateOrderView({
     const baseRef = `Baseado na Solicitação de Compra #${initialFromRequest.DocNum || initialFromRequest.DocEntry}`;
     setComments(initialFromRequest.Comments ? `${baseRef}. ${initialFromRequest.Comments}` : baseRef);
   }, [initialFromRequest]);
+
+  // Hydrate when editing an existing Draft or Effective SAP Document
+  useEffect(() => {
+    if (!editingDoc) return;
+    if (editingDoc.CardCode && !isRequest) {
+      setSelectedSupplier({
+        CardCode: editingDoc.CardCode,
+        CardName: sanitizeDisplayRequester([editingDoc.CardName], editingDoc.RequesterEmail, editingDoc.CardCode),
+        FederalTaxID: editingDoc.FederalTaxID || ''
+      });
+    }
+    if (editingDoc.BPL_IDAssignedToInvoice || editingDoc.BPLID) {
+      setSelectedBPL(String(editingDoc.BPL_IDAssignedToInvoice || editingDoc.BPLID));
+    }
+    const rawDue = editingDoc.DocDueDate || editingDoc.RequriedDate || editingDoc.RequiredDate;
+    if (rawDue) {
+      setDocDueDate(String(rawDue).split('T')[0]);
+    }
+    if (editingDoc.PaymentGroupCode !== undefined && editingDoc.PaymentGroupCode !== null) {
+      setSelectedPaymentGroup(String(editingDoc.PaymentGroupCode));
+    } else if (editingDoc.GroupNumber !== undefined && editingDoc.GroupNumber !== null) {
+      setSelectedPaymentGroup(String(editingDoc.GroupNumber));
+    }
+    const rawPayMethod = editingDoc.PaymentMethod || editingDoc.PeyMethod || editingDoc.U_FormaPG;
+    if (rawPayMethod) {
+      setSelectedPaymentMethod(String(rawPayMethod));
+    }
+    if (editingDoc.U_DataPgto) {
+      setUDataPgto(String(editingDoc.U_DataPgto).split('T')[0]);
+    }
+    if (editingDoc.SalesPersonCode !== undefined && editingDoc.SalesPersonCode !== null) {
+      setSelectedBuyer(String(editingDoc.SalesPersonCode));
+    }
+    const rawUsage = editingDoc.MainUsage ?? editingDoc.TaxExtension?.MainUsage ?? editingDoc.DocumentLines?.[0]?.Usage;
+    if (rawUsage !== undefined && rawUsage !== null && String(rawUsage).trim() !== '') {
+      setSelectedUsage(String(rawUsage));
+    }
+    setComments(editingDoc.Comments || '');
+
+    const docLines = Array.isArray(editingDoc.DocumentLines) ? editingDoc.DocumentLines : [];
+    if (docLines.length > 0) {
+      setOrderItems(
+        docLines.map((l: any) => {
+          const lineUnit = (l.MeasureUnit || l.UoM || l.UomCode || l.PurchaseUnit || 'UN').trim();
+          return {
+            LineNum: l.LineNum,
+            ItemCode: l.ItemCode,
+            ItemName: l.ItemDescription || l.ItemName || l.Dscription || l.ItemCode,
+            ItemDescription: l.ItemDescription || l.ItemName || l.Dscription || l.ItemCode,
+            Quantity: Number(l.Quantity || 1),
+            Price: Number(l.Price ?? l.UnitPrice ?? 0),
+            MeasureUnit: lineUnit,
+            UoMCode: lineUnit,
+            WarehouseCode: l.WarehouseCode || undefined,
+            CostingCode: l.CostingCode || 'BR',
+            CostingCode2: l.CostingCode2 || 'MATRIZ',
+            CostingCode3: l.CostingCode3 || 'OPER_OFF',
+            CostingCode4: l.CostingCode4 || l.ProjectCode || 'BASE',
+            ProjectCode: l.CostingCode4 || l.ProjectCode || 'BASE',
+            CostingCode5: l.CostingCode5 || undefined,
+            Usage: l.Usage !== undefined && l.Usage !== null ? String(l.Usage) : undefined,
+            BaseType: l.BaseType,
+            BaseEntry: l.BaseEntry,
+            BaseLine: l.BaseLine
+          };
+        })
+      );
+    }
+  }, [editingDoc]);
 
   const handlePaymentGroupChange = (groupNumStr: string, termsSource: any[] = paymentTermsList) => {
     setSelectedPaymentGroup(groupNumStr);
@@ -3755,6 +3834,19 @@ function CreateOrderView({
       orderData.BPLID = parsedBpl;
       orderData.BPL_IDAssignedToInvoice = parsedBpl;
 
+      if (isEditing && onUpdate && editingDoc?.DocEntry) {
+        const updateRes = await onUpdate(Number(editingDoc.DocEntry), orderData, isEditingDraft, userEmail);
+        const cleanDocTitle = title.replace('Novo ', '').replace('Nova ', '').replace('Editar ', '');
+        toast.success(
+          isEditingDraft
+            ? `Esboço ODRF #${editingDoc.DocEntry} (${cleanDocTitle}) atualizado com sucesso no SAP!`
+            : `${cleanDocTitle} #${editingDoc.DocNum || editingDoc.DocEntry} atualizado(a) com sucesso no SAP!`,
+          { duration: 7000 }
+        );
+        if (onSavedEdit) onSavedEdit(updateRes);
+        return;
+      }
+
       if (isDraftMode) {
         orderData._asDraft = true;
         orderData._standaloneDraft = true;
@@ -3863,30 +3955,68 @@ function CreateOrderView({
       />
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
         <div>
-          <h1 className="text-3xl font-bold tracking-tighter text-evo-dark uppercase">{title}</h1>
+          <h1 className="text-3xl font-bold tracking-tighter text-evo-dark uppercase">
+            {isEditing
+              ? (isEditingDraft
+                  ? `Editar Esboço #${editingDoc.DocEntry} — ${title.replace('Novo ', '').replace('Nova ', '')}`
+                  : `Editar ${title.replace('Novo ', '').replace('Nova ', '')} #${editingDoc.DocNum || editingDoc.DocEntry}`)
+              : title}
+          </h1>
           <div className="h-1 w-12 bg-evo-teal rounded-full my-2" />
-          <p className="text-xs font-bold uppercase tracking-widest text-evo-dark/40">Portal de Operações SAP Business One</p>
+          <p className="text-xs font-bold uppercase tracking-widest text-evo-dark/40">
+            {isEditing
+              ? (isEditingDraft
+                  ? 'Edição de Esboço ODRF (112) via SAP Service Layer'
+                  : 'Edição de Documento Efetivo via SAP Service Layer')
+              : 'Portal de Operações SAP Business One'}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => handleFormSubmit(true)}
-            disabled={isLoading}
-            className="h-11 px-5 rounded-none border-2 border-slate-300 hover:border-evo-dark hover:bg-slate-100 text-slate-800 font-black text-xs uppercase tracking-widest flex items-center gap-2 shadow-sm transition-all"
-            title="Gravar como Esboço no SAP (ODRF) independente do processo de aprovação"
-          >
-            <FileText className="w-4 h-4 text-amber-600" />
-            {isLoading && isSavingDraft ? 'Salvando...' : 'Gravar como Esboço'}
-          </Button>
-          <Button
-            type="button"
-            onClick={() => handleFormSubmit(false)}
-            disabled={isLoading}
-            className="evo-button-primary shadow-xl h-11 px-8 rounded-none font-black text-xs uppercase tracking-widest flex items-center gap-2"
-          >
-            {isLoading && !isSavingDraft ? 'Efetivando...' : 'Efetivar Registro'}
-          </Button>
+          {isEditing ? (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onCancelEdit?.()}
+                disabled={isLoading}
+                className="h-11 px-5 rounded-none border-2 border-slate-300 hover:border-evo-dark hover:bg-slate-100 text-slate-800 font-black text-xs uppercase tracking-widest flex items-center gap-2 shadow-sm transition-all"
+              >
+                <X className="w-4 h-4" />
+                Cancelar Edição
+              </Button>
+              <Button
+                type="button"
+                onClick={() => handleFormSubmit(isEditingDraft)}
+                disabled={isLoading}
+                className="evo-button-primary shadow-xl h-11 px-8 rounded-none font-black text-xs uppercase tracking-widest flex items-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {isLoading ? 'Salvando Alterações...' : 'Salvar Alterações'}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => handleFormSubmit(true)}
+                disabled={isLoading}
+                className="h-11 px-5 rounded-none border-2 border-slate-300 hover:border-evo-dark hover:bg-slate-100 text-slate-800 font-black text-xs uppercase tracking-widest flex items-center gap-2 shadow-sm transition-all"
+                title="Gravar como Esboço no SAP (ODRF) independente do processo de aprovação"
+              >
+                <FileText className="w-4 h-4 text-amber-600" />
+                {isLoading && isSavingDraft ? 'Salvando...' : 'Gravar como Esboço'}
+              </Button>
+              <Button
+                type="button"
+                onClick={() => handleFormSubmit(false)}
+                disabled={isLoading}
+                className="evo-button-primary shadow-xl h-11 px-8 rounded-none font-black text-xs uppercase tracking-widest flex items-center gap-2"
+              >
+                {isLoading && !isSavingDraft ? 'Efetivando...' : 'Efetivar Registro'}
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
@@ -4936,6 +5066,8 @@ function ListOrdersView({
   const [supplierEmail, setSupplierEmail] = useState('');
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
   const [orderForPrint, setOrderForPrint] = useState<any>(null);
+  const [editingDoc, setEditingDoc] = useState<any | null>(null);
+  const [isOpeningEdit, setIsOpeningEdit] = useState<boolean>(false);
 
   const isPurchaseRequestView = title.includes('Solicita');
   const currentTypeHint = isPurchaseRequestView
@@ -4945,6 +5077,35 @@ function ListOrdersView({
     : title.includes('Adiantamento')
     ? 'downpayment'
     : 'order';
+
+  const resolvedUpdateOrder = (docEntry: number, data: any, isDraft = false, email?: string) => {
+    if (currentTypeHint === 'request') return sapService.updatePurchaseRequest(docEntry, data, isDraft, email);
+    if (currentTypeHint === 'quotation') return sapService.updatePurchaseQuotation(docEntry, data, isDraft, email);
+    if (currentTypeHint === 'downpayment') return sapService.updatePurchaseDownPayment(docEntry, data, isDraft, email);
+    return sapService.updatePurchaseOrder(docEntry, data, isDraft, email);
+  };
+
+  const handleOpenEdit = async (doc: any) => {
+    if (!doc?.DocEntry) return;
+    setIsOpeningEdit(true);
+    try {
+      const isDraftDoc = Boolean(doc._isDraft || draftsOnly);
+      let fullDoc = doc;
+      try {
+        const fetched = await fetchOrderDetail(doc.DocEntry, isDraftDoc);
+        if (fetched && (fetched.DocEntry || fetched.DocumentLines)) {
+          fullDoc = { ...doc, ...fetched, _isDraft: isDraftDoc };
+        }
+      } catch {
+        fullDoc = { ...doc, _isDraft: isDraftDoc };
+      }
+      setEditingDoc(fullDoc);
+    } catch (err: any) {
+      toast.error('Erro ao abrir documento para edição.');
+    } finally {
+      setIsOpeningEdit(false);
+    }
+  };
 
   useEffect(() => {
     sapService.getBuyers().then((res) => {
@@ -5049,7 +5210,37 @@ function ListOrdersView({
   };
 
   useEffect(() => {
-    if (selectedDocEntry) {
+    if (editingDoc) {
+    const editFormTitle = currentTypeHint === 'request'
+      ? 'Nova Solicitação de Compra'
+      : currentTypeHint === 'quotation'
+      ? 'Nova Cotação de Compra'
+      : currentTypeHint === 'downpayment'
+      ? 'Novo Adiantamento a Fornecedor'
+      : 'Novo Pedido de Compra';
+
+    return (
+      <CreateOrderView
+        key={`edit-${currentTypeHint}-${editingDoc.DocEntry}`}
+        title={editFormTitle}
+        userEmail={userEmail}
+        allowAttachments={true}
+        editingDoc={editingDoc}
+        onUpdate={resolvedUpdateOrder}
+        onCancelEdit={() => setEditingDoc(null)}
+        onSavedEdit={async () => {
+          const editedEntry = editingDoc.DocEntry;
+          setEditingDoc(null);
+          await handleFetchOrders();
+          if (selectedDocEntry && Number(selectedDocEntry) === Number(editedEntry)) {
+            await handleFetchOrderDetail(editedEntry);
+          }
+        }}
+      />
+    );
+  }
+
+  if (selectedDocEntry) {
       handleFetchOrderDetail(selectedDocEntry);
     } else {
       setSelectedOrder(null);
@@ -5306,6 +5497,31 @@ function ListOrdersView({
           </div>
           {selectedOrder && (
             <div className="flex flex-wrap items-center gap-2 ml-auto">
+              {(selectedOrder._isDraft || (selectedOrder.DocumentStatus !== 'bost_Close' && selectedOrder.Cancelled !== 'tYES')) && (
+                <Button
+                  variant="default"
+                  size="sm"
+                  disabled={isOpeningEdit}
+                  onClick={() => handleOpenEdit(selectedOrder)}
+                  className="rounded-none bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black uppercase tracking-widest flex items-center gap-2 shadow-sm"
+                  title={selectedOrder._isDraft ? 'Editar Esboço ODRF (ObjType 112)' : 'Editar Documento no SAP'}
+                >
+                  <Edit className="w-3.5 h-3.5" />
+                  {isOpeningEdit ? 'Carregando...' : (selectedOrder._isDraft ? 'Editar Esboço' : 'Editar Documento')}
+                </Button>
+              )}
+              {(selectedOrder._isDraft || (selectedOrder.DocumentStatus !== 'bost_Close' && selectedOrder.Cancelled !== 'tYES')) && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleCancelOrDeleteOrder(selectedOrder)}
+                  className="rounded-none border-rose-500 text-rose-600 hover:bg-rose-600 hover:text-white text-[10px] font-black uppercase tracking-widest flex items-center gap-2 shadow-sm"
+                  title={selectedOrder._isDraft ? 'Excluir/Cancelar Esboço ODRF (112)' : 'Cancelar Documento no SAP'}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {selectedOrder._isDraft ? 'Excluir Esboço' : 'Cancelar'}
+                </Button>
+              )}
               <Button
                 variant="outline"
                 size="sm"
@@ -5416,11 +5632,13 @@ function ListOrdersView({
                     </Label>
                     <p className="text-xs font-black uppercase tracking-tight text-evo-dark">
                       {isPurchaseRequestView
-                        ? (selectedOrder?.RequesterName || selectedOrder?.Requester || selectedOrder?.CardName || '-')
-                        : (selectedOrder?.CardName || selectedOrder?.RequesterName || '-')}
+                        ? sanitizeDisplayRequester([selectedOrder?.RequesterName, selectedOrder?.Requester, selectedOrder?.CardName], selectedOrder?.RequesterEmail, '-')
+                        : sanitizeDisplayRequester([selectedOrder?.CardName, selectedOrder?.RequesterName], selectedOrder?.RequesterEmail, '-')}
                     </p>
                     <p className="text-[9px] font-bold text-evo-teal tracking-[0.2em]">
-                      {isPurchaseRequestView ? (selectedOrder?.RequesterEmail || selectedOrder?.Requester || '') : (selectedOrder?.CardCode || '')}
+                      {isPurchaseRequestView
+                        ? (selectedOrder?.RequesterEmail || (isSapServiceUser(selectedOrder?.Requester) ? '' : (selectedOrder?.Requester || '')))
+                        : (selectedOrder?.CardCode || '')}
                     </p>
                   </div>
                   {(() => {
@@ -5674,12 +5892,12 @@ function ListOrdersView({
                     <TableCell className="px-4 py-3.5 whitespace-normal min-w-[240px] max-w-[320px]">
                       <p className="text-xs font-black uppercase tracking-tight text-evo-dark leading-snug group-hover:text-evo-teal transition-colors whitespace-normal break-words">
                         {isPurchaseRequestView
-                          ? (order.RequesterName || order.Requester || order.CardName || '-')
-                          : (order.CardName || order.RequesterName || '-')}
+                          ? sanitizeDisplayRequester([order.RequesterName, order.Requester, order.CardName], order.RequesterEmail, '-')
+                          : sanitizeDisplayRequester([order.CardName, order.RequesterName], order.RequesterEmail, '-')}
                       </p>
                       <p className="text-[9px] font-bold text-evo-dark/40 tracking-wider mt-0.5">
                         {isPurchaseRequestView
-                          ? (order.RequesterEmail || order.Requester || '')
+                          ? (order.RequesterEmail || (isSapServiceUser(order.Requester) ? '' : (order.Requester || '')))
                           : (order.CardCode || '')}
                       </p>
                     </TableCell>
@@ -5741,7 +5959,21 @@ function ListOrdersView({
                     </TableCell>
                     <TableCell className="px-4 py-3.5 font-black text-sm text-evo-dark tracking-tight whitespace-nowrap w-[125px]">
                       {order.DocCurrency && order.DocCurrency !== 'R$' && order.DocCurrency !== 'BRL' ? order.DocCurrency : 'R$'}{' '}
-                      {order.DocTotal?.toLocaleString('pt-BR', { minimumFractionDigits: 2 }) || '0,00'}
+                      {(() => {
+                        const headerTotal = Number(order.DocTotal || 0);
+                        if (headerTotal > 0) return headerTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 });
+                        if (Array.isArray(order.DocumentLines) && order.DocumentLines.length > 0) {
+                          const linesSum = order.DocumentLines.reduce((acc: number, l: any) => {
+                            const lt = Number(l.LineTotal ?? l.RowTotal ?? 0);
+                            if (lt > 0) return acc + lt;
+                            const qty = Number(l.Quantity || 0);
+                            const prc = Number(l.Price ?? l.UnitPrice ?? l.PriceAfterVAT ?? 0);
+                            return acc + (qty * prc);
+                          }, 0);
+                          if (linesSum > 0) return linesSum.toLocaleString('pt-BR', { minimumFractionDigits: 2 });
+                        }
+                        return headerTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 });
+                      })()}
                     </TableCell>
                     <TableCell className="px-4 py-3.5 text-xs font-bold text-slate-700 whitespace-nowrap w-[115px]">
                       <Badge variant="outline" className="rounded-none border-slate-300 font-bold text-[10px] uppercase px-2 py-0.5 bg-slate-50">
@@ -5782,8 +6014,23 @@ function ListOrdersView({
                         {orderPoValue}
                       </span>
                     </TableCell>
-                    <TableCell className="px-4 py-3.5 text-right whitespace-nowrap w-[140px]">
+                    <TableCell className="px-4 py-3.5 text-right whitespace-nowrap w-[180px]">
                       <div className="flex items-center justify-end gap-1.5">
+                        {(order._isDraft || (order.DocumentStatus !== 'bost_Close' && order.Cancelled !== 'tYES')) && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            disabled={isOpeningEdit}
+                            className="h-9 w-9 text-blue-600 hover:bg-blue-600 hover:text-white transition-all rounded-none border border-blue-200 bg-blue-50/50"
+                            title={order._isDraft ? "Editar Esboço ODRF (ObjType 112)" : "Editar Documento no SAP"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenEdit(order);
+                            }}
+                          >
+                            <Edit className="w-4 h-4" />
+                          </Button>
+                        )}
                         {isPurchaseRequestView && onCopyToQuotation && (
                           <Button
                             variant="ghost"

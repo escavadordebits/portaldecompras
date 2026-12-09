@@ -35,7 +35,7 @@ import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { sapService } from '../services/sapService';
+import { sapService, sanitizeDisplayRequester } from '../services/sapService';
 import { 
   enviarEmailComAnexoReal, 
   parseEmailRecipients 
@@ -200,12 +200,15 @@ export function PurchaseOrderPrintModal({ isOpen, onClose, order, userEmail }: P
     return null;
   }, [currentDoc, buyersList, userEmail]);
 
-  const contactName = String(
-    matchedBuyer?.SalesEmployeeName ||
-    currentDoc.RequesterName ||
-    currentDoc.Requester ||
-    currentDoc.ContactPerson ||
-    (currentDoc.UserSign ? `Usuário SAP ${currentDoc.UserSign}` : '') ||
+  const contactName = sanitizeDisplayRequester(
+    [
+      matchedBuyer?.SalesEmployeeName,
+      currentDoc.RequesterName,
+      currentDoc.Requester,
+      currentDoc.ContactPerson,
+      currentDoc.UserSign ? `Usuário SAP ${currentDoc.UserSign}` : ''
+    ],
+    currentDoc.RequesterEmail || userEmail || '',
     '-Nenhum comprador'
   );
   const contactEmail = String(

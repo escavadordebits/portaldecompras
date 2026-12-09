@@ -602,19 +602,98 @@ export function buildPortalApprovalLines(
   return { lines, docTotal: effectiveDocTotal };
 }
 
+export function isServiceAccountName(value?: string | null): boolean {
+  const normalized = String(value || '').trim().toLowerCase();
+  return normalized === 'b1i' || normalized === 'alertsvc';
+}
+
+export function formatNameFromEmail(email?: string | null): string {
+  const raw = String(email || '').trim();
+  if (!raw || !raw.includes('@')) return '';
+  const local = raw.split('@')[0];
+  return local
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map(part => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
+}
+
+export function resolveRealPersonName(
+  candidates: Array<string | null | undefined>,
+  email?: string | null
+): string {
+  const emailLower = String(email || '').trim().toLowerCase();
+
+  // 1. Prefer explicit non-service-account, non-email name from candidates
+  for (const cand of candidates) {
+    const str = String(cand || '').trim();
+    if (!str || isServiceAccountName(str)) continue;
+    if (!str.includes('@')) return str;
+  }
+
+  // 2. Lookup by email in Approval Rules catalog (authors & approvers)
+  if (emailLower) {
+    const catalog = loadApprovalRulesCatalog();
+    const matched =
+      catalog.authorsList.find(a => String(a.email || '').trim().toLowerCase() === emailLower) ||
+      catalog.approversList.find(a => String(a.email || '').trim().toLowerCase() === emailLower);
+    if (matched?.name && !isServiceAccountName(matched.name)) {
+      return matched.name;
+    }
+    const formatted = formatNameFromEmail(emailLower);
+    if (formatted && !isServiceAccountName(formatted)) {
+      return formatted;
+    }
+  }
+
+  return '';
+}
+
+function sanitizeApprovalRecord(rec: PortalApprovalRecord): PortalApprovalRecord {
+  if (!rec) return rec;
+  const email = rec.authorEmail || rec.draftPayload?.RequesterEmail || '';
+  const resolvedAuthor = resolveRealPersonName(
+    [rec.authorName, rec.draftPayload?.RequesterName, rec.cardName],
+    email
+  );
+  if (resolvedAuthor) {
+    if (!rec.authorName || isServiceAccountName(rec.authorName)) {
+      rec.authorName = resolvedAuthor;
+    }
+    if (!rec.cardName || isServiceAccountName(rec.cardName)) {
+      rec.cardName = resolvedAuthor;
+    }
+    if (rec.draftPayload && typeof rec.draftPayload === 'object') {
+      if (isServiceAccountName(rec.draftPayload.RequesterName) || !rec.draftPayload.RequesterName) {
+        rec.draftPayload.RequesterName = resolvedAuthor;
+      }
+      if (isServiceAccountName(rec.draftPayload.Requester)) {
+        rec.draftPayload.Requester = resolvedAuthor;
+      }
+      if (isServiceAccountName(rec.draftPayload.CardName)) {
+        rec.draftPayload.CardName = resolvedAuthor;
+      }
+      if (!rec.draftPayload.RequesterEmail && email) {
+        rec.draftPayload.RequesterEmail = email;
+      }
+    }
+  }
+  return rec;
+}
+
 export function readPortalApprovalsStore(): PortalApprovalRecord[] {
   try {
-    if (!fs.existsSync(STORAGE_FILE)) return inMemoryApprovalsStore;
+    if (!fs.existsSync(STORAGE_FILE)) return inMemoryApprovalsStore.map(sanitizeApprovalRecord);
     const raw = fs.readFileSync(STORAGE_FILE, 'utf8');
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      inMemoryApprovalsStore = parsed;
-      return parsed;
+      inMemoryApprovalsStore = parsed.map(sanitizeApprovalRecord);
+      return inMemoryApprovalsStore;
     }
-    return inMemoryApprovalsStore;
+    return inMemoryApprovalsStore.map(sanitizeApprovalRecord);
   } catch (e) {
     console.warn('Error reading portal_approvals.json:', e);
-    return inMemoryApprovalsStore;
+    return inMemoryApprovalsStore.map(sanitizeApprovalRecord);
   }
 }
 
@@ -713,15 +792,22 @@ export function registerPortalDraftApproval(params: {
     creationTime: timeStr,
     authorId: matchedAuthor?.id,
     authorCode: matchedAuthor?.code || 'PORTAL_USER',
-    authorName: matchedAuthor?.name || params.authorName || params.authorEmail || 'Usuário Portal de Compras',
+    authorName: resolveRealPersonName(
+      [matchedAuthor?.name, params.authorName, params.headerData?.RequesterName],
+      emailLower || matchedAuthor?.email || ''
+    ) || 'Usuário Portal de Compras',
     authorEmail: emailLower || matchedAuthor?.email || '',
     cardCode: params.headerData?.CardCode || '',
     cardName: (
       params.objectType === '1470000113' ||
-      ['b1i', 'manager', 'sap', 'alertsvc', 'sa'].includes(String(params.headerData?.CardName || '').trim().toLowerCase())
+      isServiceAccountName(params.headerData?.CardName) ||
+      ['manager', 'sap', 'sa'].includes(String(params.headerData?.CardName || '').trim().toLowerCase())
     )
-      ? (params.authorName || params.headerData?.RequesterName || params.headerData?.CardName || 'Solicitação Interna')
-      : (params.headerData?.CardName || params.headerData?.RequesterName || params.headerData?.CardCode || 'Solicitação Interna'),
+      ? (resolveRealPersonName(
+          [matchedAuthor?.name, params.authorName, params.headerData?.RequesterName],
+          emailLower || matchedAuthor?.email || ''
+        ) || 'Solicitação Interna')
+      : (params.headerData?.CardName || resolveRealPersonName([matchedAuthor?.name, params.authorName, params.headerData?.RequesterName], emailLower) || params.headerData?.CardCode || 'Solicitação Interna'),
     docTotal,
     bplId: params.headerData?.BPL_IDAssignedToInvoice || params.headerData?.BPLID || null,
     bplName: (params.headerData?.BPL_IDAssignedToInvoice === 3 || params.headerData?.BPLID === 3) ? 'QUALITECH MACAÉ' : 'QUALITECH MATRIZ',
@@ -738,6 +824,7 @@ export function registerPortalDraftApproval(params: {
     }
   };
 
+  sanitizeApprovalRecord(record);
   store.unshift(record);
   writePortalApprovalsStore(store);
   return record;
