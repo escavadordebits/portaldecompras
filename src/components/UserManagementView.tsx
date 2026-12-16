@@ -294,6 +294,18 @@ export default function UserManagementView({ currentUserEmail }: UserManagementV
 
       await setDoc(userRef, updateData, { merge: true });
 
+      // If admin explicitly approves/saves user, remove any stale block in excluded_users
+      if (selectedUser.status === 'approved') {
+        const slugsToUnblock = Array.from(new Set([
+          selectedUser.id,
+          emailKey ? emailKey.replace(/[^a-z0-9@_.-]/g, '_') : '',
+          updateData.sapEmail ? updateData.sapEmail.toLowerCase().trim().replace(/[^a-z0-9@_.-]/g, '_') : ''
+        ].filter(Boolean)));
+        for (const slug of slugsToUnblock) {
+          try { await deleteDoc(doc(db, 'excluded_users', slug)); } catch {}
+        }
+      }
+
       // Synchronize active session if current logged-in user was updated
       const activeUserStr = sessionStorage.getItem('sap_portal_active_user');
       if (activeUserStr) {
@@ -350,9 +362,9 @@ export default function UserManagementView({ currentUserEmail }: UserManagementV
         : 'SBO_QUALITECH';
 
       const payload = {
-        email: newUser.email.trim(),
+        email: normalizedEmail,
         password: newUser.password || '',
-        sapEmail: newUser.sapEmail?.trim() || newUser.email.trim(),
+        sapEmail: (newUser.sapEmail?.trim() || normalizedEmail).toLowerCase(),
         sapCompany: companyVal,
         sector: newUser.sector?.trim() || '',
         role: newUser.role || 'user',
@@ -364,10 +376,17 @@ export default function UserManagementView({ currentUserEmail }: UserManagementV
 
       await setDoc(userRef, payload, { merge: true });
 
-      // If user was previously in excluded_users, unblock them as they are explicitly re-created
-      try {
-        await deleteDoc(doc(db, 'excluded_users', docId));
-      } catch {}
+      // If user was previously in excluded_users, unblock all possible keys (docId, email slug, sapEmail slug)
+      const slugsToUnblock = Array.from(new Set([
+        docId,
+        normalizedEmail.replace(/[^a-z0-9@_.-]/g, '_'),
+        (payload.sapEmail || '').toLowerCase().trim().replace(/[^a-z0-9@_.-]/g, '_')
+      ].filter(Boolean)));
+      for (const slug of slugsToUnblock) {
+        try {
+          await deleteDoc(doc(db, 'excluded_users', slug));
+        } catch {}
+      }
 
       toast.success(existingUser ? 'Usuário existente atualizado com sucesso!' : 'Novo usuário cadastrado com sucesso!');
       setIsCreateDialogOpen(false);

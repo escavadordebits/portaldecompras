@@ -463,6 +463,27 @@ export default function App() {
     };
   }, [activeAuthUser, isSAPLoggedIn, userProfile, sapUser, timeoutConfigTick]);
 
+  const checkHasApprovedUserInFirestore = async (emailLower: string, docKey: string): Promise<boolean> => {
+    try {
+      const directSnap = await getDoc(doc(db, 'users', docKey));
+      if (directSnap.exists() && directSnap.data()?.status === 'approved') return true;
+    } catch {}
+    try {
+      const qSnap = await getDocs(query(collection(db, 'users'), where('email', '==', emailLower)));
+      if (qSnap.docs.some(d => d.data()?.status === 'approved')) return true;
+    } catch {}
+    try {
+      const allSnap = await getDocs(collection(db, 'users'));
+      return allSnap.docs.some(d => {
+        const data = d.data();
+        const e1 = String(data?.email || '').toLowerCase().trim();
+        const e2 = String(data?.sapEmail || '').toLowerCase().trim();
+        return (e1 === emailLower || e2 === emailLower) && data?.status === 'approved';
+      });
+    } catch {}
+    return false;
+  };
+
   const validateLocalSession = async (sessionUser: any) => {
     if (isLoggingOutRef.current || isLoggedOut || (typeof window !== 'undefined' && sessionStorage.getItem('sap_portal_logged_out') === 'true')) return;
     try {
@@ -473,13 +494,18 @@ export default function App() {
       const isAdminEmail = email === 'sap.qualitech@qualitechirm.com' || email === 'sapemailb1@gmail.com';
 
       const docKey = email.replace(/[^a-z0-9@_.-]/g, '_');
-      // 1. Check excluded_users
+      // 1. Check excluded_users (only block if user does not have an active approved record in users)
       if (!isAdminEmail) {
         const excludedSnap = await getDoc(doc(db, 'excluded_users', docKey));
         if (excludedSnap.exists()) {
-          toast.error('Acesso revogado: Este usuário foi excluído da plataforma pelo administrador.');
-          handleLogout();
-          return;
+          const hasApprovedActive = await checkHasApprovedUserInFirestore(email, docKey);
+          if (hasApprovedActive) {
+            try { await deleteDoc(doc(db, 'excluded_users', docKey)); } catch {}
+          } else {
+            toast.error('Acesso revogado: Este usuário foi excluído da plataforma pelo administrador.');
+            handleLogout();
+            return;
+          }
         }
       }
 
@@ -579,19 +605,24 @@ export default function App() {
       const isAdminEmail = normalizedEmail === 'sap.qualitech@qualitechirm.com' || normalizedEmail === 'sapemailb1@gmail.com';
       const docKey = normalizedEmail.replace(/[^a-z0-9@_.-]/g, '_');
 
-      // 0. Bloqueia imediatamente se estiver na lista de usuários excluídos
+      // 0. Bloqueia imediatamente se estiver na lista de usuários excluídos (exceto se recriado/aprovado em users)
       if (!isAdminEmail) {
         try {
           const excludedSnap = await getDoc(doc(db, 'excluded_users', docKey));
           if (excludedSnap.exists()) {
-            toast.error('Acesso revogado: Este usuário foi excluído da plataforma pelo administrador.');
-            await signOut(auth);
-            setUserProfile(null);
-            setSapUser(null);
-            setIsSAPLoggedIn(false);
-            sessionStorage.removeItem('sap_portal_active_user');
-            localStorage.removeItem('sap_portal_active_user');
-            return;
+            const hasApprovedActive = await checkHasApprovedUserInFirestore(normalizedEmail, docKey);
+            if (hasApprovedActive) {
+              try { await deleteDoc(doc(db, 'excluded_users', docKey)); } catch {}
+            } else {
+              toast.error('Acesso revogado: Este usuário foi excluído da plataforma pelo administrador.');
+              await signOut(auth);
+              setUserProfile(null);
+              setSapUser(null);
+              setIsSAPLoggedIn(false);
+              sessionStorage.removeItem('sap_portal_active_user');
+              localStorage.removeItem('sap_portal_active_user');
+              return;
+            }
           }
         } catch (e) {
           console.warn('Erro ao verificar lista de excluídos:', e);
@@ -1129,15 +1160,20 @@ export default function App() {
         }
       }
 
-      // 0. Bloqueia imediatamente se o usuário estiver na lista de excluídos da plataforma
+      // 0. Bloqueia imediatamente se o usuário estiver na lista de excluídos da plataforma (exceto se recriado/aprovado em users)
       if (!isAdminEmail) {
         try {
           const excludedSnap = await getDoc(doc(db, 'excluded_users', docKey));
           if (excludedSnap.exists()) {
-            toast.error('Acesso revogado: Este usuário foi excluído da plataforma pelo administrador.');
-            try { await signOut(auth); } catch { }
-            setIsLoading(false);
-            return;
+            const hasApprovedActive = await checkHasApprovedUserInFirestore(cleanEmail, docKey);
+            if (hasApprovedActive) {
+              try { await deleteDoc(doc(db, 'excluded_users', docKey)); } catch {}
+            } else {
+              toast.error('Acesso revogado: Este usuário foi excluído da plataforma pelo administrador.');
+              try { await signOut(auth); } catch { }
+              setIsLoading(false);
+              return;
+            }
           }
         } catch (e) {
           console.warn('Erro ao verificar lista de excluídos:', e);
